@@ -1,6 +1,6 @@
 # Plate Pocketer â€” Fusion 360 add-in
 
-Select a plate, choose a wall offset, and the add-in pockets it and fillets the pocket corners for you.
+Select a plate, choose how much material to leave around the edge and holes, and the add-in pockets it and fillets the pocket corners for you.
 
 ## Install
 
@@ -18,13 +18,15 @@ Works on Windows and Mac with no extra installs.
 |---|---|
 | Plate | The face to pocket from (usually the top face), or the plate body (the largest flat face is used). |
 | Pattern | See the table below. |
-| Wall offset | Material left around the outside edge and around every hole or cutout, including ones that don't reach the selected face. |
+| Hole wall | Material left around every hole and cutout, including ones that don't reach the selected face. |
+| Edge margin | Solid border along the outside edge of the plate. Thicker than the hole wall by default, so pockets sit toward the middle. |
 | Rib width | Width of the ribs between pockets. |
 | Cell size / max span | Standard: the target spacing of the infill ribs. Grids and Voronoi: the size of each cell. |
 | Pattern rotation | Grids only. Grids line up with the plate's longest straight edge; this rotates them further. |
 | Random seed | Voronoi only. Change it to get a different pattern. |
 | Corner radius | Fillet radius for the inside corners of the pockets. Set it to your end mill radius or a little more. |
 | Min pocket width | Regions narrower than this stay solid instead of becoming sliver pockets. |
+| Fill partial edge cells under (%) | Grids only. Where the plate edge cuts a grid cell, the leftover piece stays solid if it's smaller than this share of a full cell. 0 pockets every piece. |
 | Through pockets / Floor thickness | Cut down to the plate's bottom face, or leave a floor of this thickness. |
 | Floor fillet | Optional fillet between the pocket walls and the floor (for blind pockets). |
 | Live preview | Shows the result before you click OK (slower on big plates). |
@@ -40,17 +42,22 @@ The result is a hidden `Pocket Layout` sketch, a `Plate Pockets` extrude-cut and
 | Isogrid | A grid of equilateral triangles. | Stiff in every direction, like aerospace panels. |
 | Orthogrid | A square grid. | Simple to machine; bending in two directions. |
 | Honeycomb | Hexagonal cells. | Even weight removal and a nice look. |
-| Voronoi | Organic, random-looking cells. | Looks. |
+| Voronoi | Organic, random-looking cells: small along the edges, big in the middle. | Looks, with pockets concentrated in the centre. |
 | Open | No ribs, apart from the connectors that tie holes to the walls. | Maximum weight removal on lightly loaded plates. |
 
 ## How it chooses the pockets
 
 1. **Plate thickness**: the plate's bottom is the depth with the most downward-facing flat area. That way the floor of a blind hole drilled from below, or the end of a bracket leg, isn't mistaken for the bottom. Through pockets cut down to that face rather than "through all", and anything solid just below it (a flange or a thicker rim) is kept clear like a hole.
 2. **Finding every feature**: as well as the selected face, the solid is sliced just below the top, just above the bottom, at a few depths in between, and just above and below every flat face parallel to the plate (counterbore floors, steps). A point only counts as material if it is solid in every slice. That way, holes drilled from the other side, counterbores, side holes and steps all get a wall around them.
-3. **Keep-outs**: the plate outline is offset inwards and every hole is offset outwards by the wall offset. Circular holes get a concentric circle; other shapes use Fusion's sketch offset.
-4. **Ribs**: grid patterns are lined up with the plate's longest straight edge, and Voronoi cells grow from randomly nudged seed points. For Standard and Truss, rib nodes are hole centres and plate corners. Standard also adds points spaced along the edges and a triangular infill grid at the *Cell size*. The nodes are joined by a Delaunay triangulation, which gives well-shaped triangles. Ribs are accepted shortest first. A rib is dropped if it crosses a cutout, stays inside the wall band, or would leave a sliver pocket narrower than about two cutter diameters beside it.
-5. **Pocket selection**: Fusion splits the sketch into regions. A region is cut only if it is inside the plate, at least one wall offset from every edge and hole, clear of every rib, and big enough for the cutter (inscribed radius > corner radius). As a safety check, every point on the region's boundary is also tested, so a missing keep-out curve can never eat into a wall.
-6. **Nothing floats**: grid and Voronoi patterns don't know where your holes are, so a hole's wall ring can end up in the middle of a pocket, and with through pockets it would fall out. After the ribs are planned, the add-in works out which pieces of material touch (wall bands, hole rings, ribs). Every piece that isn't tied to the outer wall gets the shortest connector rib that doesn't cross a void, nearest first, so chains of holes link up. Holes get a second connector from another direction when one is reasonably close. A rib that only grazes a hole ring doesn't count as connected. The summary dialog says how many connectors were added. In Open mode with a floor, bosses can stand on the floor, so connectors are skipped there.
+3. **Keep-outs**: the plate outline is offset inwards by the edge margin and every hole is offset outwards by the hole wall. Circular holes get a concentric circle; other shapes use Fusion's sketch offset.
+4. **Ribs**: grid patterns are lined up with the plate's longest straight edge, and Voronoi cells grow from randomly scattered seed points that are closer together near the edges, so the big pockets end up in the middle. For Standard and Truss, rib nodes are hole centres and plate corners. Standard also adds points spaced along the edges and a triangular infill grid at the *Cell size*. The nodes are joined by a Delaunay triangulation, which gives well-shaped triangles. Ribs are accepted shortest first. A rib is dropped if it crosses a cutout, stays inside the wall band, or would leave a sliver pocket narrower than about two cutter diameters beside it.
+5. **Pocket selection**: Fusion splits the sketch into regions. A region is cut only if it is inside the plate, at least the edge margin from the plate edge and the hole wall from every hole, clear of every rib, and big enough for the cutter (inscribed radius > corner radius). As a safety check, every point on the region's boundary is also tested, so a missing keep-out curve can never eat into a wall.
+6. **Strong connections**: grid and Voronoi patterns don't know where your holes are. A hole's wall ring could end up floating in a pocket, or held on only by a tangent touch with a neighbouring ring or a rib. Three steps make every hole solidly held:
+   - **Weak joints become bridges.** Where two rings, a ring and the edge, or a ring and a rib only just touch, overlap by a hair or miss by less than a cutter can fit through, a solid bridge fills the gap. It's widened until the pocket left on either side is wide enough to cut and fillet cleanly.
+   - **Nothing floats.** Any piece not tied to the outer wall gets the shortest connector rib that doesn't cross a void, nearest first, so chains of holes link up.
+   - **Two connections per hole.** Every hole needs at least two strong connections to ribs or the plate edge, at least 90° apart, so it's held from two different sides. A neighbouring hole doesn't count, and neither does a rib that only grazes the ring. Missing connections get connector ribs, chosen to avoid running alongside a wall.
+
+   The summary dialog says how many bridges and connectors were added. In Open mode with a floor, bosses can stand on the floor, so connectors are skipped there.
 7. **Fillets**: every vertical *internal* edge of the cut is filleted with the corner radius. Outside corners stay sharp because a cutter can make those. If Fusion rejects a fillet, the edge set is split in half recursively, so only the problem corners are skipped. The summary dialog reports any skipped corners.
 
 ## Tests
@@ -61,7 +68,7 @@ The geometry module is pure Python and does not need Fusion to run its tests:
 python -m unittest discover tests
 ```
 
-The connectivity tests rasterise the cut plate and check that no piece is left floating. They need numpy, scipy and matplotlib, and are skipped without them.
+The connectivity tests rasterise the cut plate and check that no piece is left floating, nothing hangs by a thin neck, and cutting away any single 60° wedge of material around a hole still leaves it attached. They need numpy, scipy and matplotlib, and are skipped without them.
 
 ## License
 

@@ -6,7 +6,7 @@
   "description": {
     "": "Automatically pockets and fillets plates: wall offset around edges and holes, truss/infill ribs, cutter-radius corner fillets."
   },
-  "version": "1.0.0",
+  "version": "1.1.0",
   "runOnStartup": false,
   "supportedOS": "windows|mac",
   "editEnabled": true

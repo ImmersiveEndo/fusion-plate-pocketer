@@ -342,6 +342,17 @@ class SegIndex(object):
                 best = dd
         return best
 
+    def candidate_ids(self, p, d):
+        """Indices of segments in grid cells within d of p (unfiltered)."""
+        c = self.cell
+        seen = set()
+        for i in range(int(math.floor((p[0] - d) / c)), int(math.floor((p[0] + d) / c)) + 1):
+            for j in range(int(math.floor((p[1] - d) / c)), int(math.floor((p[1] + d) / c)) + 1):
+                for idx in self.grid.get((i, j), ()):
+                    if idx not in seen:
+                        seen.add(idx)
+                        yield idx
+
     def ids_within(self, p, d):
         """Indices of the segments closer than d to p."""
         c = self.cell
@@ -486,6 +497,39 @@ def group_loops(polylines, tol=1e-3):
     return out
 
 
+def _in_convex(p, poly, shrink):
+    """Is p inside convex polygon ``poly`` by more than ``shrink``?"""
+    area2 = sum(poly[k][0] * poly[(k + 1) % len(poly)][1] - poly[(k + 1) % len(poly)][0] * poly[k][1]
+                for k in range(len(poly)))
+    sign = 1.0 if area2 >= 0 else -1.0
+    for k in range(len(poly)):
+        a, b = poly[k], poly[(k + 1) % len(poly)]
+        L = dist(a, b)
+        if L < 1e-12:
+            continue
+        # signed distance, positive on the inside
+        d = sign * ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])) / L
+        if d <= shrink:
+            return False
+    return True
+
+
+def region_area(segs, rows=64):
+    """Area of the region bounded by an unordered set of closed-loop
+    segments (even-odd), by scanline integration."""
+    if not segs:
+        return 0.0
+    xmin, ymin, xmax, ymax = bbox_of_segments(segs)
+    dy = (ymax - ymin) / float(rows)
+    total = 0.0
+    for k in range(rows):
+        y = ymin + (k + 0.5013) * dy
+        hits = sorted(x1 + (y - y1) * (x2 - x1) / (y2 - y1)
+                      for (x1, y1), (x2, y2) in segs if (y1 > y) != (y2 > y))
+        total += sum(hits[m + 1] - hits[m] for m in range(0, len(hits) - 1, 2)) * dy
+    return total
+
+
 class PocketPlanner(object):
     """Plans ribs for a plate and decides which sketch regions are pockets.
 
@@ -504,14 +548,22 @@ class PocketPlanner(object):
                     that aligns the pattern with the plate's longest edge)
     seed:           random seed for the Voronoi pattern
     min_pocket:     smallest pocket width worth cutting
+    edge_wall:      material left along the plate's outer outline (defaults
+                    to ``wall``); a thicker border keeps pockets toward the
+                    centre of the plate
+    edge_cell_frac: partial cells along the outer edge smaller than this
+                    fraction of a full cell are left solid (0 = off)
     """
 
     CHECK_TOL = 0.01  # 0.1 mm tolerance for the safety checks (cm)
 
     def __init__(self, layers, wall, rib_width, corner_radius,
                  strategy=STRATEGY_STANDARD, cell_size=0.0, angle_deg=0.0, seed=1,
-                 min_pocket=0.0, connect_islands=True, void_layers=()):
+                 min_pocket=0.0, connect_islands=True, void_layers=(), edge_wall=None,
+                 edge_cell_frac=0.0):
         self.wall = float(wall)
+        self.edge_wall = float(edge_wall) if edge_wall else self.wall
+        self.edge_cell_frac = float(edge_cell_frac)
         self.rib = float(rib_width)
         self.corner_r = float(corner_radius)
         self.strategy = strategy
@@ -559,6 +611,12 @@ class PocketPlanner(object):
         self.diag = diag
         self.cell = max(diag / 60.0, self.wall / 2.0, 1e-3)
         self.index = SegIndex(self.segs, self.cell)
+        # Holes and cutouts get ``wall``, outer outlines get ``edge_wall``.
+        self.loop_wall = [self.wall if h else self.edge_wall for h in self.is_hole]
+        self.seg_loop = []
+        for i, l in enumerate(self.loops):
+            self.seg_loop.extend([i] * len(l))
+        self.max_wall = max(self.loop_wall)
         self.layer_strips = [_StripIndex(s, self.cell) for s in layer_segs]
         self.void_strips = [_StripIndex(s, self.cell) for s in void_segs]
 
@@ -573,6 +631,9 @@ class PocketPlanner(object):
         self.nodes = []
         self.ribs = []
         self.bosses = []
+        self.patches = []      # solid bridges: {'poly': quad, 'links': (node, node)}
+        self.connectors = []
+        self.hole_links = set()  # rib indices of connectors that end on another hole
         if strategy != STRATEGY_OPEN and self.rib > 0:
             planners = {
                 STRATEGY_STANDARD: self._plan_truss,
@@ -587,9 +648,15 @@ class PocketPlanner(object):
                 planners.get(strategy, self._plan_truss)()
             if needs_cell:
                 self._clip_ribs()
-        self.connectors = []
+        # Weak joints first (tangent / hairline contacts become solid
+        # bridges), then make sure nothing floats and every hole has two
+        # strong connections, then bridge any weak joints the new connector
+        # ribs created.
+        self._bridge_pinches()
         if connect_islands and self.rib > 0:
             self._connect_islands()
+            self._ensure_two_connections()
+            self._bridge_pinches()
         if self.ribs:
             self._seal_junctions()
         self.rib_index = SegIndex(self.ribs, self.cell)
@@ -600,7 +667,6 @@ class PocketPlanner(object):
         its walls). Grid lines and Voronoi edges otherwise run far outside the
         plate, where they cross each other and make hundreds of useless
         sketch profiles that Fusion has to compute and we have to classify."""
-        reach = self.wall + self.rib
         clipped = []
         for a, b in self.ribs:
             L = dist(a, b)
@@ -611,7 +677,7 @@ class PocketPlanner(object):
             for k in range(steps + 1):
                 t = k / float(steps)
                 p = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
-                if self.in_material(p) or self.index.any_within(p, reach):
+                if self.in_material(p) or self._near_wall(p, self.rib):
                     ts.append(t)
             if not ts:
                 continue
@@ -638,7 +704,7 @@ class PocketPlanner(object):
         for key, (p, angs) in ends.items():
             if key in have or not self.in_material(p):
                 continue
-            if self.index.any_within(p, self.wall - self.boss_r):
+            if self._near_wall(p, -self.boss_r):
                 continue  # buried in the wall band, nothing can leak
             angs.sort()
             n = len(angs)
@@ -698,24 +764,30 @@ class PocketPlanner(object):
             if rx != ry:
                 parent[rx] = ry
 
-        # Pieces only count as joined when they overlap solidly - a rib that
-        # merely grazes a hole ring would leave a weak, thin neck.
-        # wall band <-> wall band: overlap at least half a wall deep
+        # Pieces only count as joined when they overlap solidly; weak joints
+        # (tangent or hairline contacts) have already been turned into solid
+        # bridges by _bridge_pinches, which are linked below.
         for i, l in enumerate(self.loops):
             find(i)
             for a, b in loop_segments(l):
                 for p in sample_segment(a, b, step):
-                    for sid in self.index.ids_within(p, 1.5 * self.wall):
-                        if seg_loop[sid] != i:
-                            union(i, seg_loop[sid])
+                    for sid in self.index.ids_within(p, self.loop_wall[i] + self.max_wall):
+                        j = seg_loop[sid]
+                        if j != i and self._loops_strongly_joined_at(p, i, j, sid):
+                            union(i, j)
 
-        # rib <-> wall band
+        # rib <-> wall band: the rib must reach well into the band
         def link_rib(k):
             a, b = self.ribs[k]
             find(nL + k)
             for p in sample_segment(a, b, step):
-                for sid in self.index.ids_within(p, self.wall):  # centreline inside the band
-                    union(nL + k, seg_loop[sid])
+                for sid in self.index.ids_within(p, self.max_wall):
+                    j = seg_loop[sid]
+                    if self._rib_deep_in(p, j, sid):
+                        union(nL + k, j)
+
+        for patch in self.patches:
+            union(*patch['links'])
 
         for k in range(len(self.ribs)):
             link_rib(k)
@@ -730,7 +802,7 @@ class PocketPlanner(object):
                 if b1[0] > b2[2] or b2[0] > b1[2] or b1[1] > b2[3] or b2[1] > b1[3]:
                     continue
                 d, m = seg_seg_closest(self.ribs[k1], self.ribs[k2])
-                if d < h and (self.in_material(m) or self.index.any_within(m, self.wall)):
+                if d < h and (self.in_material(m) or self._near_wall(m)):
                     union(nL + k1, nL + k2)
 
         anchors = [i for i in range(nL) if not self.is_hole[i]]
@@ -810,6 +882,8 @@ class PocketPlanner(object):
             self.ribs.append((s, q))
             self.connectors.append((s, q))
             k = len(self.ribs) - 1
+            if node < nL and self.is_hole[node]:
+                self.hole_links.add(k)
             union(nL + k, root)
             union(nL + k, node)
             return (s, q, nL + k)
@@ -851,6 +925,379 @@ class PocketPlanner(object):
                     best[r] = c
 
     # -- queries ------------------------------------------------------------
+    # -- strong joints ----------------------------------------------------------
+    def _loops_strongly_joined_at(self, p, i, j, sid):
+        """Do the wall bands of loops i and j overlap by at least a rib width
+        here (p on loop i, sid a segment of loop j)?"""
+        a, b = self.index.segs[sid]
+        return dist_point_seg(p, a, b) < self.loop_wall[i] + self.loop_wall[j] - self.rib
+
+    def _rib_deep_in(self, p, j, sid):
+        """Is rib centreline point p deep enough inside loop j's wall band that
+        the whole rib width lands on the ring (not a grazing, tangent touch)?"""
+        a, b = self.index.segs[sid]
+        w = self.loop_wall[j]
+        depth = w - self.rib / 2.0 if w > self.rib / 2.0 else 0.5 * w
+        return dist_point_seg(p, a, b) <= depth
+
+    def _pinch_gap(self):
+        """Narrowest pocket channel that can be cut and filleted cleanly."""
+        return max(2.2 * self.corner_r, self.rib, 1e-3)
+
+    def _blocked(self, p, rib_idx):
+        """Is p solid (wall band, void, rib, boss or bridge) - i.e. not pocket?"""
+        if self._near_wall(p) or not self.in_material(p):
+            return True
+        if rib_idx is not None and rib_idx.any_within(p, self.rib / 2.0, dist_point_strip):
+            return True
+        if any(dist(p, b) < self.boss_r for b in self.bosses):
+            return True
+        return any(_in_convex(p, q['poly'], 0.0) for q in self.patches)
+
+    def _free_run(self, c, u, cap, rib_idx):
+        step = cap / 8.0
+        run = 0.0
+        while run < cap:
+            q = (c[0] + u[0] * (run + step), c[1] + u[1] * (run + step))
+            if self._blocked(q, rib_idx):
+                break
+            run += step
+        return run
+
+    def _loop_centre(self, i):
+        if i in self.circles:
+            return self.circles[i][0]
+        x0, y0, x1, y1 = bbox_of_segments(loop_segments(self.loops[i]))
+        return ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+
+    def _bridge_pinches(self):
+        """Turn weak joints into solid bridges.
+
+        Where two wall rings (or a ring and the edge band, or a ring and a rib)
+        only just touch, overlap by a hair, or miss each other by less than a
+        cutter can get through, the cut would leave a tangent "connection" and
+        a sliver of pocket that can't be machined or filleted. Each such pinch
+        gets a solid bridge across it, widened until the pocket left on either
+        side of the bridge is wide enough to cut cleanly.
+        """
+        G = self._pinch_gap()
+        h = self.rib / 2.0
+        nL = len(self.loops)
+        rib_idx = SegIndex(self.ribs, self.cell) if self.ribs else None
+        done = set(frozenset(q['links']) for q in self.patches)
+        step = max(min(self.wall, self.edge_wall, self.rib if self.rib > 0 else self.wall) / 2.0, 1e-3)
+        pinches = []
+
+        # ring <-> ring and ring <-> edge band
+        best = {}
+        for i, l in enumerate(self.loops):
+            wi = self.loop_wall[i]
+            for a, b in loop_segments(l):
+                for pt in sample_segment(a, b, step):
+                    for sid in self.index.ids_within(pt, wi + self.max_wall + G):
+                        j = self.seg_loop[sid]
+                        if j <= i or not (self.is_hole[i] or self.is_hole[j]):
+                            continue
+                        sa, sb = self.index.segs[sid]
+                        q = closest_point_on_seg(pt, sa, sb)
+                        d = dist(pt, q)
+                        if (i, j) not in best or d < best[(i, j)][0]:
+                            best[(i, j)] = (d, pt, q)
+        for (i, j), (d, pt, q) in best.items():
+            wi, wj = self.loop_wall[i], self.loop_wall[j]
+            if wi + wj - self.rib < d < wi + wj + G and d > 1e-6:
+                pinches.append((pt, q, i, j))
+
+        # ring <-> rib (a rib grazing a ring or passing just outside it)
+        for k, (a, b) in enumerate(self.ribs):
+            near = {}
+            for pt in sample_segment(a, b, step):
+                for sid in self.index.ids_within(pt, self.max_wall + h + G):
+                    j = self.seg_loop[sid]
+                    if not self.is_hole[j]:
+                        continue
+                    sa, sb = self.index.segs[sid]
+                    q = closest_point_on_seg(pt, sa, sb)
+                    d = dist(pt, q)
+                    if j not in near or d < near[j][0]:
+                        near[j] = (d, q, pt)
+            for j, (d, q, pt) in near.items():
+                w = self.loop_wall[j]
+                inside = point_in_segments(pt, loop_segments(self.loops[j]))
+                if not inside and w - h < d < w + h + G:
+                    pinches.append((q, pt, j, nL + k))
+
+        for pA, pB, nA, nB in sorted(pinches, key=lambda t: dist(t[0], t[1])):
+            key = frozenset((nA, nB))
+            if key in done:
+                continue
+            done.add(key)
+            patch = self._make_bridge(pA, pB, nA, nB, G, rib_idx)
+            if patch:
+                self.patches.append(patch)
+
+    def _make_bridge(self, pA, pB, nA, nB, G, rib_idx):
+        nL = len(self.loops)
+        D = dist(pA, pB)
+        u = ((pB[0] - pA[0]) / D, (pB[1] - pA[1]) / D)
+        n = (-u[1], u[0])
+        h = self.rib / 2.0
+        # probe at the middle of the gap between the two bands (or of their
+        # overlap), not between the loops themselves
+        wA = self.loop_wall[nA] if nA < nL else h
+        wB = self.loop_wall[nB] if nB < nL else h
+        x = max(h, 0.5 * G)
+        x_max = 2.0 * self.max_wall + G + 2.0 * self.rib
+        def in_bridged(c):
+            # still inside one of the two things being bridged (or their gap)
+            for node in (nA, nB):
+                if node < nL:
+                    sid_hit = any(self.seg_loop[sid] == node
+                                  for sid in self.index.ids_within(c, self.loop_wall[node]))
+                    if sid_hit or (self.is_hole[node] and
+                                   point_in_segments(c, loop_segments(self.loops[node]))):
+                        return True
+                else:
+                    ra, rb = self.ribs[node - nL]
+                    if dist_point_strip(c, ra, rb) < h:
+                        return True
+            return False
+
+        def side_ok(x_off, sgn):
+            """Is the gap beside the bridge at this offset either closed by
+            other solid or wide enough to cut?"""
+            ox, oy = n[0] * x_off * sgn, n[1] * x_off * sgn
+            step = G / 8.0
+            # scan past both ends, so a gap that opens up beyond the joined
+            # pieces is measured at its real width
+            t0, t1 = -(wA + G), D + wB + G
+            run = best = 0.0
+            touched = False
+            t = t0
+            while t <= t1:
+                c = (pA[0] + u[0] * t + ox, pA[1] + u[1] * t + oy)
+                if in_bridged(c):
+                    run = 0.0
+                elif self._blocked(c, rib_idx):
+                    touched = True   # other solid closes the gap here
+                    run = 0.0
+                else:
+                    run += step
+                    best = max(best, run)
+                t += step
+            return best >= G or (touched and best == 0.0)
+
+        done_side = {1.0: False, -1.0: False}
+        x_side = {1.0: x_max, -1.0: x_max}
+        while x < x_max and not all(done_side.values()):
+            for sgn in (1.0, -1.0):
+                if not done_side[sgn]:
+                    if side_ok(x, sgn):
+                        done_side[sgn] = True
+                        x_side[sgn] = x
+            x += max(self.rib, G) / 4.0
+        x = max(x_side.values())
+        x = min(x, x_max)
+
+        def anchor(p, node, outward):
+            # reach into the thing being bridged: a round hole's centre, past
+            # a rib's far edge, or a little beyond a loop's boundary
+            if node < nL and node in self.circles:
+                return self.circles[node][0]
+            e = h if node >= nL else min(self.loop_wall[node], x) * 0.5
+            return (p[0] + outward[0] * e, p[1] + outward[1] * e)
+
+        a = anchor(pA, nA, (-u[0], -u[1]))
+        b = anchor(pB, nB, u)
+        poly = [(a[0] + n[0] * x, a[1] + n[1] * x), (b[0] + n[0] * x, b[1] + n[1] * x),
+                (b[0] - n[0] * x, b[1] - n[1] * x), (a[0] - n[0] * x, a[1] - n[1] * x)]
+        return {'poly': poly, 'links': (nA, nB), 'width': 2.0 * x}
+
+    def hole_connections(self, i):
+        """Directions (radians, seen from the hole's centre) of the strong
+        connections tying hole i's wall ring to the rest of the plate: ribs
+        landing on the ring with their full width, the edge band overlapping
+        it by at least a rib width, and bridges to a rib or the edge.
+
+        A neighbouring hole doesn't count: two rings fused together would
+        otherwise "connect" each other while the pair hangs off one rib."""
+        c = self._loop_centre(i)
+        loop = self.loops[i]
+        segs = loop_segments(loop)
+        own = SegIndex(segs, self.cell)
+        w = self.loop_wall[i]
+        h = self.rib / 2.0
+        depth_req = w - h if w > h else 0.5 * w
+        reach = max(dist(c, p) for p in loop) + w
+        step = max(min(w, self.rib) / 3.0, 1e-3)
+        dirs = []
+
+        def zone(p):
+            return point_in_segments(p, segs) or own.any_within(p, w)
+
+        def deep(p):
+            return point_in_segments(p, segs) or own.any_within(p, depth_req + 1e-9)
+
+        for k, (a, b) in enumerate(self.ribs):
+            if k in self.hole_links or dist_point_seg(c, a, b) > reach + h:
+                continue
+            pts = sample_segment(a, b, step)
+            if not any(deep(p) for p in pts):
+                continue
+            prev = zone(pts[0])
+            for k in range(1, len(pts)):
+                cur = zone(pts[k])
+                if cur != prev:
+                    q = pts[k]
+                    dirs.append(math.atan2(q[1] - c[1], q[0] - c[0]))
+                prev = cur
+
+        best = {}
+        for a, b in segs:
+            for pt in sample_segment(a, b, step):
+                for sid in self.index.ids_within(pt, w + self.max_wall):
+                    j = self.seg_loop[sid]
+                    if j != i and not self.is_hole[j] and                             self._loops_strongly_joined_at(pt, i, j, sid):
+                        sa, sb = self.index.segs[sid]
+                        d = dist_point_seg(pt, sa, sb)
+                        if j not in best or d < best[j][0]:
+                            best[j] = (d, pt)
+        for d, pt in best.values():
+            dirs.append(math.atan2(pt[1] - c[1], pt[0] - c[0]))
+
+        for patch in self.patches:
+            other = [n for n in patch['links'] if n != i]
+            if i in patch['links'] and other and                     (other[0] >= len(self.loops) or not self.is_hole[other[0]]):
+                px = sum(p[0] for p in patch['poly']) / 4.0
+                py = sum(p[1] for p in patch['poly']) / 4.0
+                dirs.append(math.atan2(py - c[1], px - c[0]))
+        return dirs
+
+    @staticmethod
+    def _spread_ok(dirs, min_sep=math.radians(90)):
+        """At least two connections, and two of them at least min_sep apart
+        (so the hole is held from genuinely different sides)."""
+        for x in range(len(dirs)):
+            for y in range(x + 1, len(dirs)):
+                if abs((dirs[x] - dirs[y] + math.pi) % (2 * math.pi) - math.pi) >= min_sep:
+                    return True
+        return False
+
+    def _path_ok(self, s, q, void_r):
+        step = max(min(self.wall, self.rib) / 2.0, 1e-3)
+        if dist(s, q) - void_r < 1e-6:
+            return False
+        for p in sample_segment(s, q, step):
+            if dist(p, s) <= void_r + 1e-6:
+                continue
+            if not self.in_material(p) and not self.index.any_within(p, 1e-3):
+                return False
+        return True
+
+    def _ray_hits(self, s, targets, skip_node, count):
+        """First target segment hit by each of ``count`` rays cast from s."""
+        hits = []
+        for k in range(count):
+            ang = 2.0 * math.pi * k / count
+            dx, dy = math.cos(ang), math.sin(ang)
+            best = None
+            for a, b, node in targets:
+                if node == skip_node:
+                    continue
+                ex, ey = b[0] - a[0], b[1] - a[1]
+                den = dx * ey - dy * ex
+                if abs(den) < 1e-12:
+                    continue
+                t = ((a[0] - s[0]) * ey - (a[1] - s[1]) * ex) / den
+                v = ((a[0] - s[0]) * dy - (a[1] - s[1]) * dx) / den
+                if t > 1e-6 and 0.0 <= v <= 1.0 and (best is None or t < best):
+                    best = t
+            if best is not None:
+                hits.append((s[0] + dx * best, s[1] + dy * best))
+        return hits
+
+    def _hugs_wall(self, s, q, void_r, src):
+        """Would rib s->q run alongside a wall (leaving a sliver of pocket
+        between them) for much of its length?"""
+        h = self.rib / 2.0
+        G = self._pinch_gap()
+        L = dist(s, q) - void_r
+        if L <= 0:
+            return False
+        ux, uy = (q[0] - s[0]) / dist(s, q), (q[1] - s[1]) / dist(s, q)
+        start = (s[0] + ux * void_r, s[1] + uy * void_r)
+        src_reach = self.loop_wall[src] + h + G
+        pts = sample_segment(start, q, max(min(self.wall, self.rib) / 2.0, 1e-3))
+        # ignore the ends, where the rib meets its own hole and its target
+        inner = [p for p in pts if dist(p, q) > self.max_wall + h + G and
+                 not any(self.seg_loop[sid] == src for sid in self.index.ids_within(p, src_reach))]
+        if not inner:
+            return False
+        close = sum(1 for p in inner if self._near_wall(p, h + G))
+        return close > 0.25 * len(inner)
+
+    def _ensure_two_connections(self):
+        """Every hole ring gets at least two strong connections, at least 90
+        degrees apart, so no hole hangs off a single rib or a tangent touch."""
+        nL = len(self.loops)
+        targets = []
+        for j in range(nL):
+            if not self.is_hole[j]:  # the plate edge, never another hole
+                targets.extend((a, b, j) for a, b in loop_segments(self.loops[j]))
+        for i in range(nL):
+            if not self.is_hole[i]:
+                continue
+            c = self._loop_centre(i)
+            w = self.loop_wall[i]
+            own = SegIndex(loop_segments(self.loops[i]), self.cell)
+            if i in self.circles:
+                srcs = [(self.circles[i][0], self.circles[i][1])]
+            else:
+                l = self.loops[i]
+                stride = max(1, len(l) // 48)
+                srcs = [(l[k], 0.0) for k in range(0, len(l), stride)]
+            for _ in range(3):
+                dirs = self.hole_connections(i)
+                if self._spread_ok(dirs):
+                    break
+                cands = []
+                tg = targets + [(a, b, nL + k) for k, (a, b) in enumerate(self.ribs)
+                                if k not in self.hole_links]
+                for s, void_r in srcs:
+                    # closest point on every target, plus the first structure
+                    # hit by rays cast all round the hole (so a hole whose
+                    # nearest targets are all blocked still finds a spoke)
+                    pts = [closest_point_on_seg(s, a, b) for a, b, node in tg if node != i]
+                    pts.extend(self._ray_hits(s, tg, i, 24))
+                    for q in pts:
+                        if own.any_within(q, w + 1e-6):
+                            continue  # already part of this hole's ring
+                        ang = math.atan2(q[1] - c[1], q[0] - c[0])
+                        if dirs and min(abs((ang - d + math.pi) % (2 * math.pi) - math.pi)
+                                        for d in dirs) < math.radians(90):
+                            continue
+                        cands.append((dist(s, q) - void_r, s, q, void_r))
+                cands.sort(key=lambda t: t[0])
+                pick = next((t for t in cands if self._path_ok(t[1], t[2], t[3])
+                             and not self._hugs_wall(t[1], t[2], t[3], i)), None)
+                if pick is None:
+                    break
+                self.ribs.append((pick[1], pick[2]))
+                self.connectors.append((pick[1], pick[2]))
+
+    def _near_wall(self, p, extra=0.0):
+        """Is p inside the wall band of any loop (grown by ``extra``)?"""
+        reach = self.max_wall + extra
+        if reach <= 0:
+            return False
+        for idx in self.index.candidate_ids(p, reach):
+            d = self.loop_wall[self.seg_loop[idx]] + extra
+            if d > 0:
+                a, b = self.index.segs[idx]
+                if dist_point_seg(p, a, b) < d:
+                    return True
+        return False
+
     def in_material(self, p):
         return (all(s.contains(p) for s in self.layer_strips)
                 and not any(s.contains(p) for s in self.void_strips))
@@ -877,7 +1324,9 @@ class PocketPlanner(object):
         half = self.rib / 2.0 - shrink
         if self.ribs and self.rib_index.any_within(p, half, dist_point_strip):
             return True
-        return bool(self.bosses) and self.boss_index.any_within(p, self.boss_r - shrink)
+        if self.bosses and self.boss_index.any_within(p, self.boss_r - shrink):
+            return True
+        return any(_in_convex(p, q['poly'], shrink) for q in self.patches)
 
     # -- pattern ribs (isogrid / orthogrid / honeycomb / voronoi) ------------
     def _touches_pocket(self, a, b):
@@ -886,11 +1335,10 @@ class PocketPlanner(object):
         if L < 1e-6:
             return False
         steps = max(2, min(600, int(L / max(self.rib, L / 600.0, 1e-3))))
-        clear = self.wall + 0.5 * self.rib
         for k in range(steps + 1):
             t = k / float(steps)
             p = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
-            if self.in_material(p) and not self.index.any_within(p, clear):
+            if self.in_material(p) and not self._near_wall(p, 0.5 * self.rib):
                 return True
         return False
 
@@ -956,14 +1404,37 @@ class PocketPlanner(object):
                 if self._touches_pocket(a, b):
                     self.ribs.append((a, b))
 
+    def _edge_distance(self, p, cap):
+        """Distance from p to the nearest outer outline (capped)."""
+        if not hasattr(self, '_outline_index'):
+            segs = [sg for l, h in zip(self.loops, self.is_hole) if not h for sg in loop_segments(l)]
+            self._outline_index = SegIndex(segs, self.cell)
+        return self._outline_index.min_dist(p, cap)
+
+    def _graded_spacing(self, p, s):
+        """Cell spacing at p: 0.6*s at the plate edge, growing to 1.15*s once
+        well inside, so pockets concentrate toward the centre."""
+        x0, y0, x1, y1 = self.bbox
+        depth = max(1.5 * s, 0.25 * min(x1 - x0, y1 - y0))
+        f = min(1.0, self._edge_distance(p, depth) / depth)
+        return s * (0.6 + 0.55 * f)
+
     def _plan_voronoi(self):
         s = self.max_span
         rng = random.Random(self.seed)
+        # Seeds are scattered with a spacing that grows from the edge to the
+        # middle: small cells (more ribs) along the edge where the bolts and
+        # loads are, big pockets in the centre. Seeds run right up to the
+        # walls so no edge cell balloons into a huge pocket hugging the edge.
         seeds = []
-        keep_off = self.wall + 0.25 * s
-        for p in self._lattice(s, self.base_angle, 0.0):
-            q = (p[0] + rng.uniform(-0.38, 0.38) * s, p[1] + rng.uniform(-0.38, 0.38) * s)
-            if self.in_material(q) and not self.index.any_within(q, keep_off):
+        x0, y0, x1, y1 = self.bbox
+        tries = int(60 * (x1 - x0) * (y1 - y0) / (s * s)) + 200
+        for _ in range(tries):
+            q = (rng.uniform(x0, x1), rng.uniform(y0, y1))
+            if not self.in_material(q) or self._near_wall(q, 0.1 * s):
+                continue
+            r = 0.85 * self._graded_spacing(q, s)
+            if all(dist(q, o) >= r for o in seeds):
                 seeds.append(q)
         n_real = len(seeds)
         if n_real < 2:
@@ -1023,9 +1494,8 @@ class PocketPlanner(object):
                 if i not in self.circles:
                     for p in perimeter_samples(l, self.max_span):
                         add(p, 0.0, 'edge')
-            keep_off = self.wall + 0.35 * self.max_span
             for p in tri_lattice(self.bbox, self.max_span):
-                if self.in_material(p) and not self.index.any_within(p, keep_off):
+                if self.in_material(p) and not self._near_wall(p, 0.35 * self.max_span):
                     add(p, 0.0, 'fill')
 
         self.nodes = nodes
@@ -1051,7 +1521,6 @@ class PocketPlanner(object):
         # twice the wall), otherwise the rib just leaves a sliver pocket.
         side = 0.5 * self.rib + max(4.0 * self.corner_r, 2.0 * self.wall)
         steps = max(4, min(200, int(L / max(self.rib, 1e-3))))
-        clear = self.wall + 0.5 * self.rib
         in_zone = open_both = 0
         for k in range(1, steps):
             t = k / float(steps)
@@ -1060,14 +1529,14 @@ class PocketPlanner(object):
                 continue  # inside the hole the rib radiates from
             if not self.in_material(p) and not self.index.any_within(p, 1e-4):
                 return False  # crosses a cutout or leaves the plate
-            if self.index.any_within(p, clear):
+            if self._near_wall(p, 0.5 * self.rib):
                 continue  # this stretch is inside the wall band anyway
             in_zone += 1
             # Is there room for a cutter-sized pocket on both sides?
             ok = True
             for sgn in (1.0, -1.0):
                 q = (p[0] - uy * side * sgn, p[1] + ux * side * sgn)
-                if (not self.in_material(q) or self.index.any_within(q, self.wall)
+                if (not self.in_material(q) or self._near_wall(q)
                         or self._near_existing_rib(q)):
                     ok = False
                     break
@@ -1091,7 +1560,7 @@ class PocketPlanner(object):
         tol = self.CHECK_TOL
         if not self.in_material(sample):
             return Classification(False, 'outside plate', sample, clearance)
-        if self.index.any_within(sample, self.wall - tol):
+        if self._near_wall(sample, -tol):
             return Classification(False, 'wall', sample, clearance)
         if self._in_rib(sample, tol):
             return Classification(False, 'rib', sample, clearance)
@@ -1100,14 +1569,48 @@ class PocketPlanner(object):
         # let the pocket eat into the wall.
         # Sample densely enough that the boundary can't jump across a wall
         # band or a rib between two samples.
-        step = max(min(self.wall, self.rib if self.ribs else self.wall) / 3.0, 0.005)
+        step = max(min(self.wall, self.edge_wall,
+                       self.rib if self.ribs else self.wall) / 3.0, 0.005)
+        touches_edge = False
         for a, b in segs:
             n = max(1, int(math.ceil(dist(a, b) / step)))
             for k in range(n):
                 t = k / float(n)
                 p = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
-                if self.index.any_within(p, self.wall - tol) or self._in_rib(p, tol):
+                if self._near_wall(p, -tol) or self._in_rib(p, tol):
                     return Classification(False, 'unsafe', sample, clearance)
+                if not touches_edge and self._near_outline(p, 3 * tol):
+                    touches_edge = True
         if clearance < self.min_clearance:
             return Classification(False, 'too small for cutter', sample, clearance)
+        # Partial cells cut off by the plate edge are left solid when they're
+        # much smaller than a full cell: keeps the border clean and the
+        # pockets toward the centre of the plate.
+        cell = self._cell_area()
+        if touches_edge and cell and self.edge_cell_frac > 0 and                 region_area(segs) < self.edge_cell_frac * cell:
+            return Classification(False, 'partial edge cell', sample, clearance)
         return Classification(True, 'pocket', sample, clearance)
+
+    def _near_outline(self, p, extra):
+        """Is p within the edge band (+extra) of an outer outline?"""
+        for idx in self.index.candidate_ids(p, self.edge_wall + extra):
+            if not self.is_hole[self.seg_loop[idx]]:
+                a, b = self.index.segs[idx]
+                if dist_point_seg(p, a, b) < self.edge_wall + extra:
+                    return True
+        return False
+
+    def _cell_area(self):
+        """Area of one full cell of a regular grid pattern (None otherwise).
+
+        Only the regular grids have "partial" cells where the plate edge
+        cuts through the grid; Standard's edge triangles and Voronoi's graded
+        edge cells are deliberately smaller, and leaving them solid would
+        just leave chunks of solid along the edge."""
+        s = self.max_span
+        if s <= 0:
+            return None
+        return {STRATEGY_ISOGRID: 0.433 * s * s,    # equilateral triangle
+                STRATEGY_ORTHOGRID: s * s,
+                STRATEGY_HONEYCOMB: 0.866 * s * s,  # hexagon, centre spacing s
+                }.get(self.strategy)

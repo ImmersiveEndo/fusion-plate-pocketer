@@ -7,9 +7,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'PlatePocketer'
 import pocket_geometry as geo  # noqa: E402
 
 try:
+    import numpy as np
     import raster_check  # needs numpy, scipy, matplotlib
 except ImportError:  # pragma: no cover
-    raster_check = None
+    np = raster_check = None
 
 
 def rect(x0, y0, x1, y1):
@@ -140,7 +141,9 @@ class RibPlanningTests(unittest.TestCase):
     def test_open_has_no_ribs_except_connectors(self):
         p = geo.PocketPlanner([[PLATE] + HOLES], 0.4, 0.3, 0.2, geo.STRATEGY_OPEN, 4.0)
         self.assertEqual(p.ribs, p.connectors)   # only what ties the holes in
-        self.assertEqual(len(p.connectors), len(HOLES))
+        for i, hole in enumerate(p.is_hole):
+            if hole:
+                self.assertTrue(p._spread_ok(p.hole_connections(i)), 'hole %d' % i)
         p = geo.PocketPlanner([[PLATE] + HOLES], 0.4, 0.3, 0.2, geo.STRATEGY_OPEN, 4.0,
                               connect_islands=False)
         self.assertEqual(p.ribs, [])
@@ -285,14 +288,15 @@ class ConnectivityTests(unittest.TestCase):
     def test_hidden_hole_is_connected_too(self):
         layers = [[rect(0, 0, 30, 15)], [rect(0, 0, 30, 15), circle(15, 7.5, 0.5)]]
         p = self.assert_connected(layers, geo.STRATEGY_VORONOI, 6.0, seed=4)
-        self.assertTrue(p.connectors)
+        hole = [i for i, h in enumerate(p.is_hole) if h][0]
+        self.assertTrue(p._spread_ok(p.hole_connections(hole)))
 
-    def test_holes_get_two_connectors(self):
-        p = geo.PocketPlanner([BIG_PLATE], 0.4, 0.3, 0.16, geo.STRATEGY_VORONOI, 5.0, seed=1)
-        per_hole = {}
-        for a, _ in p.connectors:
-            per_hole[a] = per_hole.get(a, 0) + 1
-        self.assertGreaterEqual(sum(1 for n in per_hole.values() if n >= 2), len(per_hole) // 2)
+    def test_every_hole_held_from_two_sides(self):
+        for s in (geo.STRATEGY_VORONOI, geo.STRATEGY_HONEYCOMB, geo.STRATEGY_OPEN):
+            p = geo.PocketPlanner([BIG_PLATE], 0.4, 0.3, 0.16, s, 5.0, seed=1)
+            for i, hole in enumerate(p.is_hole):
+                if hole:
+                    self.assertTrue(p._spread_ok(p.hole_connections(i)), '%s hole %d' % (s, i))
 
 
 class VoidLayerAndClipTests(unittest.TestCase):
@@ -314,6 +318,80 @@ class VoidLayerAndClipTests(unittest.TestCase):
                 for q in (a, b):
                     self.assertTrue(-margin <= q[0] <= 20 + margin and -margin <= q[1] <= 10 + margin,
                                     '%s rib end %r far outside the plate' % (s, q))
+
+
+# Holes placed to make weak joints: rings exactly tangent, overlapping by a
+# hair, and a ring that only just touches the edge band - the "connected by a
+# tangent" cases testers reported.
+TRICKY = [rect(0, 0, 40, 20)] +     [circle(x, y, 0.25) for x in (2, 10, 20, 30, 38) for y in (2, 18)] +     [circle(14, 10, 1.1), circle(27, 9, 0.8), circle(20, 10, 0.25), circle(6, 10, 0.25),
+     circle(34, 12, 0.25), circle(8, 5, 0.25), circle(9.3, 5, 0.25), circle(25, 1.0, 0.25),
+     circle(31.5, 9.0, 0.3), circle(32.85, 9.0, 0.3)]
+
+
+@unittest.skipIf(raster_check is None, 'numpy/scipy/matplotlib not installed')
+class StrongConnectionTests(unittest.TestCase):
+    """Physical checks on the rasterised cut plate."""
+
+    def holes(self, p):
+        return [(p.circles[i][0], p.circles[i][1] + p.loop_wall[i])
+                for i in sorted(p.circles) if p.is_hole[i]]
+
+    def test_every_hole_has_two_strong_connections(self):
+        # Cutting away any single 60-degree wedge of material around a hole
+        # must leave it attached through material at least ~a rib thick.
+        for s in (geo.STRATEGY_STANDARD, geo.STRATEGY_TRUSS, geo.STRATEGY_ISOGRID,
+                  geo.STRATEGY_ORTHOGRID, geo.STRATEGY_HONEYCOMB, geo.STRATEGY_VORONOI,
+                  geo.STRATEGY_OPEN):
+            p = geo.PocketPlanner([TRICKY], 0.4, 0.3, 0.16, s, 5.0, seed=1, min_pocket=0.5)
+            r = raster_check.simulate(p, [TRICKY], px=0.05)
+            rho = 0.4 * min(p.rib, p.wall)  # thinner of rib / hole wall
+            self.assertEqual(r.single_connection_holes(self.holes(p), rho, 1.5 * p.rib), [], s)
+            self.assertEqual(r.weakly_attached_pieces(rho), [], s)
+
+    def test_tangent_rings_are_bridged_solid(self):
+        layers = [[rect(0, 0, 20, 12), circle(8, 6, 0.25), circle(9.3, 6, 0.25)]]
+        p = geo.PocketPlanner(layers, 0.4, 0.3, 0.16, geo.STRATEGY_VORONOI, 4.0, seed=2)
+        a, b = sorted(i for i in p.circles)
+        self.assertTrue(any(set(q['links']) == {a, b} for q in p.patches))
+        r = raster_check.simulate(p, layers, px=0.03)
+        near_touch = np.hypot(r.X - 8.65, r.Y - 6.0) < p._pinch_gap()
+        self.assertFalse((r.pocket & near_touch).any(), 'pocket left in the tangent pinch')
+
+
+class EdgeBiasTests(unittest.TestCase):
+    def test_edge_margin_is_separate_from_hole_wall(self):
+        p = geo.PocketPlanner([[PLATE, circle(10, 5, 0.5)]], 0.4, 0.3, 0.2, geo.STRATEGY_OPEN,
+                              edge_wall=1.0, connect_islands=False)
+        self.assertEqual(p.loop_wall, [1.0, 0.4])
+        self.assertEqual(p.classify(segs_of(rect(0.6, 0.6, 5, 9))).reason, 'unsafe')
+        self.assertTrue(p.classify(segs_of(rect(1.0, 1.0, 5, 9))).is_pocket)
+        # 0.45 from the hole edge is fine with a 0.4 hole wall
+        self.assertTrue(p.classify(segs_of(rect(10.95, 3, 15, 7))).is_pocket)
+
+    def test_small_partial_cells_on_the_edge_stay_solid(self):
+        p = geo.PocketPlanner([[PLATE]], 0.4, 0.3, 0.16, geo.STRATEGY_ORTHOGRID, 3.0,
+                              edge_cell_frac=0.4, connect_islands=False)
+        # grid lines run through the plate centre every 3 cm (x = 1, 4, 7...,
+        # y = 2, 5, 8); these regions sit between them
+        small_on_edge = segs_of(rect(0.4, 2.15, 0.85, 4.85))  # 1.2 cm2 < 40% of 9 cm2
+        small_inside = segs_of(rect(4.15, 2.15, 5.0, 4.85))
+        self.assertEqual(p.classify(small_on_edge).reason, 'partial edge cell')
+        self.assertTrue(p.classify(small_inside).is_pocket)
+        p0 = geo.PocketPlanner([[PLATE]], 0.4, 0.3, 0.16, geo.STRATEGY_ORTHOGRID, 3.0,
+                               edge_cell_frac=0.0, connect_islands=False)
+        self.assertTrue(p0.classify(small_on_edge).is_pocket)
+
+    @unittest.skipIf(raster_check is None, 'numpy/scipy/matplotlib not installed')
+    def test_voronoi_edge_cells_are_not_the_biggest(self):
+        # The released version let the cells along the edge balloon, so the
+        # biggest pockets hugged the edge. Now they should be smaller than the
+        # ones in the middle.
+        layers = [[rect(0, 0, 30, 18)]]
+        for seed in (1, 2, 3):
+            p = geo.PocketPlanner(layers, 0.4, 0.3, 0.16, geo.STRATEGY_VORONOI, 4.0, seed=seed,
+                                  edge_wall=0.6)
+            edge, inner = raster_check.simulate(p, layers, px=0.06).pocket_sizes(0.2)
+            self.assertLess(np.mean(edge), np.mean(inner), 'seed %d' % seed)
 
 
 if __name__ == '__main__':

@@ -1,12 +1,12 @@
 """Plate Pocketer - a Fusion 360 add-in that lightens plates.
 
-Select a plate (its top face, or the body), set the wall offset and the
+Select a plate (its top face, or the body), set the edge margin, hole wall and the
 cutter/corner radius, and the add-in will:
 
   1. slice the solid at several depths so holes, counterbores, steps and
      side holes that don't break the selected face are found too,
   2. sketch keep-out curves: every outline offset inwards and every hole or
-     cutout offset outwards by the wall offset,
+     cutout offset outwards by the hole wall,
   3. plan ribs in the chosen pattern (standard truss + infill, truss,
      isogrid, orthogrid, honeycomb, voronoi or none),
   4. pick the sketch profiles that are real pockets (clear of walls and ribs,
@@ -118,8 +118,11 @@ class _CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                 vi.tooltip = tip
                 return vi
 
-            value('wall', 'Wall offset', '4 mm',
-                  'Material left around the plate edge and around every hole / cutout.')
+            value('wall', 'Hole wall', '4 mm',
+                  'Material left around every hole and cutout.')
+            value('edge', 'Edge margin', '6 mm',
+                  'Solid border left along the outside edge of the plate. A thicker '
+                  'border keeps the pockets toward the middle of the plate.')
             value('rib', 'Rib width', '3 mm', 'Width of the ribs between pockets.')
             value('span', 'Cell size / max span', '50 mm',
                   'Standard: infill ribs keep pockets roughly this size. '
@@ -136,6 +139,12 @@ class _CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                   'Pocket corner fillet radius. Set to your end mill radius (or a bit more).')
             value('minPocket', 'Min pocket width', '5 mm',
                   'Regions narrower than this are left solid instead of becoming sliver pockets.')
+            edge_cells = inputs.addIntegerSpinnerCommandInput(
+                'edgeCells', 'Fill partial edge cells under (%)', 0, 100, 5, 40)
+            edge_cells.tooltip = ('Grids only: where the plate edge cuts a grid cell, the leftover '
+                                  'piece is left solid if it is smaller than this share of a full '
+                                  'cell. Keeps the border clean. 0 = pocket every piece.')
+            edge_cells.isVisible = False
 
             inputs.addBoolValueInput('through', 'Through pockets', True, '', True)
             floor = value('floor', 'Floor thickness', '1 mm',
@@ -168,6 +177,7 @@ class _InputChangedHandler(adsk.core.InputChangedEventHandler):
         inputs.itemById('rib').isVisible = strategy != geo.STRATEGY_OPEN or through
         inputs.itemById('span').isVisible = strategy not in (geo.STRATEGY_OPEN, geo.STRATEGY_TRUSS)
         inputs.itemById('angle').isVisible = strategy in _GRID_STRATEGIES
+        inputs.itemById('edgeCells').isVisible = strategy in _GRID_STRATEGIES
         inputs.itemById('seed').isVisible = strategy == geo.STRATEGY_VORONOI
 
 
@@ -175,7 +185,7 @@ class _ValidateHandler(adsk.core.ValidateInputsEventHandler):
     def notify(self, args):
         inputs = args.inputs
         ok = inputs.itemById('plate').selectionCount == 1
-        for id_ in ('wall', 'corner'):
+        for id_ in ('wall', 'edge', 'corner'):
             vi = inputs.itemById(id_)
             ok = ok and vi.isValidExpression and vi.value > 0
         for id_ in ('rib', 'span', 'floor', 'floorFillet', 'minPocket'):
@@ -236,6 +246,8 @@ def _read_inputs(inputs):
         'angle_deg': math.degrees(inputs.itemById('angle').value),
         'seed': inputs.itemById('seed').value,
         'min_pocket': inputs.itemById('minPocket').value,
+        'edge': inputs.itemById('edge').value,
+        'edge_cells': inputs.itemById('edgeCells').value / 100.0,
         'through': through,
         'floor': 0.0 if through else inputs.itemById('floor').value,
         'floor_fillet': 0.0 if through else inputs.itemById('floorFillet').value,
@@ -257,6 +269,7 @@ class PocketResult(object):
         self.filleted = 0
         self.fillet_failed = 0
         self.connectors = 0
+        self.bridges = 0
         self.mass_before = 0.0
         self.mass_after = 0.0
         self.warnings = []
@@ -267,8 +280,11 @@ class PocketResult(object):
             removed = 100.0 * (self.mass_before - self.mass_after) / self.mass_before
             lines.append('Removed {:.1f}% of the plate volume.'.format(removed))
         lines.append('Filleted {} pocket corner(s).'.format(self.filleted))
+        if self.bridges:
+            lines.append('Filled {} weak joint(s) (holes or ribs that only just touched) with '
+                         'solid bridges.'.format(self.bridges))
         if self.connectors:
-            lines.append('Added {} connector rib(s) so no hole or rib is left floating.'.format(
+            lines.append('Added {} connector rib(s) so every hole has two strong connections and nothing floats.'.format(
                 self.connectors))
         if self.fillet_failed:
             lines.append('WARNING: {} corner(s) could not be filleted at this radius - '
@@ -277,10 +293,13 @@ class PocketResult(object):
         if small:
             lines.append('{} region(s) were narrower than the min pocket width / cutter and '
                          'left solid.'.format(small))
+        partial = self.skipped.get('partial edge cell', 0)
+        if partial:
+            lines.append('{} partial cell(s) along the edge were left solid.'.format(partial))
         unsafe = self.skipped.get('unsafe', 0)
         if unsafe:
             lines.append('{} region(s) were left solid because their outline came closer than '
-                         'the wall offset or rib width to a wall or rib.'.format(unsafe))
+                         'the edge margin, hole wall or rib width allows.'.format(unsafe))
         lines.extend('WARNING: ' + w for w in self.warnings)
         return '\n'.join(lines)
 
@@ -405,7 +424,9 @@ def pocket_plate(entity, params):
                                 wall, params['rib'], corner, params['strategy'], params['span'],
                                 params['angle_deg'], params['seed'], params['min_pocket'],
                                 connect_islands=connect,
-                                void_layers=[[e['poly'] for e in layer] for layer in void_slices])
+                                void_layers=[[e['poly'] for e in layer] for layer in void_slices],
+                                edge_wall=params['edge'], edge_cell_frac=params['edge_cells'])
+    result.bridges = len(planner.patches)
     result.connectors = len(planner.connectors)
 
     # --- keep-out curves ----------------------------------------------------
@@ -413,12 +434,13 @@ def pocket_plate(entity, params):
     for i, poly in enumerate(planner.loops):
         if i in planner.circles:
             (cx, cy), r = planner.circles[i]
-            circles.addByCenterRadius(adsk.core.Point3D.create(cx, cy, 0), r + wall)
+            circles.addByCenterRadius(adsk.core.Point3D.create(cx, cy, 0), r + planner.loop_wall[i])
             continue
         li, ei = planner.sources[i]
         entry = all_layers[li][ei]
         curves = entry['curves'] or _add_geometry(sketch, entry['geoms'])
-        if not curves or not _offset_loop(sketch, curves, poly, planner.is_hole[i], wall):
+        if not curves or not _offset_loop(sketch, curves, poly, planner.is_hole[i],
+                                          planner.loop_wall[i]):
             result.warnings.append(
                 'Could not offset one of the plate {}; pockets next to it were skipped.'.format(
                     'cutouts' if planner.is_hole[i] else 'outlines'))
@@ -433,6 +455,12 @@ def pocket_plate(entity, params):
         for s in (1.0, -1.0):
             lines.addByTwoPoints(adsk.core.Point3D.create(a[0] + s * nx, a[1] + s * ny, 0),
                                  adsk.core.Point3D.create(b[0] + s * nx, b[1] + s * ny, 0))
+    for patch in planner.patches:  # solid bridges across weak joints
+        poly = patch['poly']
+        for k in range(len(poly)):
+            a, b = poly[k], poly[(k + 1) % len(poly)]
+            lines.addByTwoPoints(adsk.core.Point3D.create(a[0], a[1], 0),
+                                 adsk.core.Point3D.create(b[0], b[1], 0))
     for c in planner.bosses:
         circles.addByCenterRadius(adsk.core.Point3D.create(c[0], c[1], 0), planner.boss_r)
     sketch.isComputeDeferred = False
@@ -452,7 +480,7 @@ def pocket_plate(entity, params):
             result.skipped[c.reason] = result.skipped.get(c.reason, 0) + 1
     if pocket_profiles.count == 0:
         sketch.deleteMe()
-        raise PocketError('No pockets fit with these settings. Try a smaller wall offset, '
+        raise PocketError('No pockets fit with these settings. Try a smaller edge margin, hole wall, '
                           'rib width or corner radius.')
 
     # --- cut ----------------------------------------------------------------
