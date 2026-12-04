@@ -32,8 +32,9 @@ Works on Windows and Mac with no extra installs.
 | Through pockets / Floor thickness | Cut down to the plate's bottom face, or leave a floor of this thickness. |
 | Floor fillet | Optional fillet between the pocket walls and the floor (for blind pockets). |
 | Live preview | Shows the result before you click OK (slower on big plates). |
+| Advanced → Show timing details | Adds how long each step took to the summary. Handy for reporting a slow plate: screenshot the summary and include it in your report. |
 
-The result is a hidden `Pocket Layout` sketch, a `Plate Pockets` extrude-cut and `Pocket Fillets`, grouped in the timeline. To change the layout, undo and run the command again with new settings. You can also edit the sketch by hand.
+The result is a hidden `Pocket Layout` sketch, a `Plate Pockets` extrude-cut and `Pocket Fillets`, grouped in the timeline. To change the layout, undo and run the command again with new settings. You can also edit the sketch by hand. The summary at the end says how long the run took.
 
 ### Patterns
 
@@ -50,7 +51,7 @@ The result is a hidden `Pocket Layout` sketch, a `Plate Pockets` extrude-cut and
 ## How it chooses the pockets
 
 1. **Plate thickness**: the plate's bottom is the depth with the most downward-facing flat area. That way the floor of a blind hole drilled from below, or the end of a bracket leg, isn't mistaken for the bottom. Through pockets cut down to that face rather than "through all", and anything solid just below it (a flange or a thicker rim) is kept clear like a hole.
-2. **Finding every feature**: as well as the selected face, the solid is sliced just below the top, just above the bottom, at a few depths in between, and just above and below every flat face parallel to the plate (counterbore floors, steps). A point only counts as material if it is solid in every slice. That way, holes drilled from the other side, counterbores, side holes and steps all get a wall around them.
+2. **Finding every feature**: as well as the selected face, the solid is sliced just below the top, just above the bottom, at a few depths in between, and just above and below every flat face parallel to the plate (counterbore floors, steps). A point only counts as material if it is solid in every slice. That way, holes drilled from the other side, counterbores, side holes and steps all get a wall around them. A plain flat plate with only straight-through holes looks the same at every depth, so it skips the slicing.
 3. **Keep-outs**: the plate outline is offset inwards by the edge margin and every hole is offset outwards by the hole wall. Circular holes get a concentric circle; other shapes use Fusion's sketch offset.
 4. **Ribs**: grid patterns are lined up with the plate's longest straight edge, and Voronoi cells grow from randomly scattered seed points that are closer together near the edges, so the big pockets end up in the middle. For Standard and Truss, rib nodes are hole centres and plate corners. Standard also adds points spaced along the edges and a triangular infill grid at the *Cell size*. The nodes are joined by a Delaunay triangulation, which gives well-shaped triangles. Ribs are accepted shortest first. A rib is dropped if it crosses a cutout, stays inside the wall band, or would leave a sliver pocket narrower than about two cutter diameters beside it.
 5. **Pocket selection**: Fusion splits the sketch into regions. A region is cut only if it is inside the plate, at least the edge margin from the plate edge and the hole wall from every hole, clear of every rib, and big enough for the cutter (inscribed radius > corner radius). As a safety check, every point on the region's boundary is also tested, so a missing keep-out curve can never eat into a wall.
@@ -60,7 +61,7 @@ The result is a hidden `Pocket Layout` sketch, a `Plate Pockets` extrude-cut and
    - **Two connections per hole.** Every hole needs at least two strong connections to ribs or the plate edge, at least 90° apart, so it's held from two different sides. A neighbouring hole doesn't count, and neither does a rib that only grazes the ring. Missing connections get connector ribs, chosen to avoid running alongside a wall.
 
    The summary dialog says how many bridges and connectors were added. In Open mode with a floor, bosses can stand on the floor, so connectors are skipped there.
-7. **Fillets**: every vertical *internal* edge of the cut is filleted with the corner radius. Outside corners stay sharp because a cutter can make those. If Fusion rejects a fillet, the edge set is split in half recursively, so only the problem corners are skipped. The summary dialog reports any skipped corners.
+7. **Fillets**: every vertical *internal* edge of the cut is filleted with the corner radius. Outside corners stay sharp because a cutter can make those. Before filleting, each corner is measured: corners where the fillet can't fit on the wall next to it are left sharp straight away, and corners that might clash with a neighbour are done last. That way the main batch goes through as one fillet. If Fusion still rejects a fillet, the edge set is split in half recursively, so only the problem corners are skipped. The summary dialog reports any skipped corners.
 
 ## Tests
 

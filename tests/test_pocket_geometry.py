@@ -94,6 +94,15 @@ class ClassificationTests(unittest.TestCase):
         c = p.classify(segs_of(rect(5, 5, 5.3, 5.3)))
         self.assertEqual(c.reason, 'too small for cutter')
 
+    def test_quick_reject_keeps_reasons(self):
+        # Thin regions skip the full check but keep the same verdict and reason.
+        p = self.planner()
+        c = p.classify(segs_of(rect(0.05, 2, 0.3, 8)))  # strip inside the edge wall band
+        self.assertFalse(c.is_pocket)
+        self.assertEqual(c.reason, 'wall')
+        c = p.classify(segs_of(rect(5, 2, 5.3, 8)))     # thin strip in open material
+        self.assertEqual(c.reason, 'too small for cutter')
+
     def test_hole_interior_rejected(self):
         p = self.planner(holes=HOLES)
         c = p.classify(segs_of(circle(10, 5, 1.0)))

@@ -1557,10 +1557,31 @@ class PocketPlanner(object):
         segs = [s for s in region_segs if dist(s[0], s[1]) > 1e-9]
         if not segs:
             return Classification(False, 'empty')
+        tol = self.CHECK_TOL
+        # Quick reject: a region whose bounding box can't hold the cutter
+        # circle can never be a pocket, so the full check below is skipped.
+        # Fusion makes many of these (wall bands, rib strips). The reason is
+        # still worked out from the box centre, so the summary only counts
+        # real small pockets as "too small".
+        xs = [p[0] for s in segs for p in s]
+        ys = [p[1] for s in segs for p in s]
+        x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+        if min(x1 - x0, y1 - y0) < 2.0 * self.min_clearance:
+            c = ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+            if not point_in_segments(c, segs) or not self.in_material(c):
+                reason = 'sliver'
+            elif self._near_wall(c, -tol):
+                reason = 'wall'
+            elif self._in_rib(c, tol):
+                reason = 'rib'
+            elif self._boundary_check(segs)[0]:
+                reason = 'unsafe'
+            else:
+                reason = 'too small for cutter'
+            return Classification(False, reason)
         sample, clearance = interior_point(segs)
         if sample is None:
             return Classification(False, 'degenerate')
-        tol = self.CHECK_TOL
         if not self.in_material(sample):
             return Classification(False, 'outside plate', sample, clearance)
         if self._near_wall(sample, -tol):
@@ -1572,18 +1593,9 @@ class PocketPlanner(object):
         # let the pocket eat into the wall.
         # Sample densely enough that the boundary can't jump across a wall
         # band or a rib between two samples.
-        step = max(min(self.wall, self.edge_wall,
-                       self.rib if self.ribs else self.wall) / 3.0, 0.005)
-        touches_edge = False
-        for a, b in segs:
-            n = max(1, int(math.ceil(dist(a, b) / step)))
-            for k in range(n):
-                t = k / float(n)
-                p = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
-                if self._near_wall(p, -tol) or self._in_rib(p, tol):
-                    return Classification(False, 'unsafe', sample, clearance)
-                if not touches_edge and self._near_outline(p, 3 * tol):
-                    touches_edge = True
+        unsafe, touches_edge = self._boundary_check(segs)
+        if unsafe:
+            return Classification(False, 'unsafe', sample, clearance)
         if clearance < self.min_clearance:
             return Classification(False, 'too small for cutter', sample, clearance)
         # Partial cells cut off by the plate edge are left solid when they're
@@ -1593,6 +1605,26 @@ class PocketPlanner(object):
         if touches_edge and cell and self.edge_cell_frac > 0 and                 region_area(segs) < self.edge_cell_frac * cell:
             return Classification(False, 'partial edge cell', sample, clearance)
         return Classification(True, 'pocket', sample, clearance)
+
+    def _boundary_check(self, segs):
+        """Sample the region boundary densely enough that it can't jump across
+        a wall band or a rib between samples. Returns (unsafe, touches_edge):
+        unsafe if any point is inside a wall band or rib, touches_edge if it
+        reaches the outer edge band."""
+        tol = self.CHECK_TOL
+        step = max(min(self.wall, self.edge_wall,
+                       self.rib if self.ribs else self.wall) / 3.0, 0.005)
+        touches_edge = False
+        for a, b in segs:
+            n = max(1, int(math.ceil(dist(a, b) / step)))
+            for k in range(n):
+                t = k / float(n)
+                p = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+                if self._near_wall(p, -tol) or self._in_rib(p, tol):
+                    return True, touches_edge
+                if not touches_edge and self._near_outline(p, 3 * tol):
+                    touches_edge = True
+        return False, touches_edge
 
     def _near_outline(self, p, extra):
         """Is p within the edge band (+extra) of an outer outline?"""

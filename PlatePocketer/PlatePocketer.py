@@ -19,6 +19,7 @@ Licensed under the GNU GPL v3.0; see LICENSE.
 """
 import math
 import os
+import time
 import traceback
 
 import adsk.core
@@ -157,6 +158,11 @@ class _CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                          'Fillet between pocket walls and floor (0 = none, ball/bull-nose cutters).')
             ffil.isVisible = False
             inputs.addBoolValueInput('preview', 'Live preview', True, '', False)
+            advanced = inputs.addGroupCommandInput('advanced', 'Advanced')
+            advanced.isExpanded = False
+            timing = advanced.children.addBoolValueInput('timing', 'Show timing details', True, '', False)
+            timing.tooltip = ('Adds how long each step took to the summary at the end. '
+                              'Useful for reporting a slow plate.')
 
             for handler, event in ((_ExecuteHandler(), cmd.execute),
                                    (_PreviewHandler(), cmd.executePreview),
@@ -254,8 +260,19 @@ def _read_inputs(inputs):
         'through': through,
         'floor': 0.0 if through else inputs.itemById('floor').value,
         'floor_fillet': 0.0 if through else inputs.itemById('floorFillet').value,
+        'timing': _bool_input(inputs, 'timing'),
     }
     return entity, params
+
+
+def _bool_input(inputs, id_):
+    """Read a checkbox that may sit inside the Advanced group."""
+    vi = inputs.itemById(id_)
+    if not vi:
+        group = adsk.core.GroupCommandInput.cast(inputs.itemById('advanced'))
+        vi = group.children.itemById(id_) if group else None
+    vi = adsk.core.BoolValueCommandInput.cast(vi)
+    return bool(vi and vi.value)
 
 
 # ---------------------------------------------------------------------------
@@ -265,8 +282,27 @@ class PocketError(Exception):
     pass
 
 
+class _Timer(object):
+    """Wall-clock time of each step, for the summary."""
+
+    def __init__(self):
+        self.start = self._last = time.perf_counter()
+        self.stages = []
+
+    def lap(self, name, detail=''):
+        now = time.perf_counter()
+        self.stages.append((name, now - self._last, detail))
+        self._last = now
+
+    @property
+    def total(self):
+        return self._last - self.start
+
+
 class PocketResult(object):
     def __init__(self):
+        self.timer = _Timer()
+        self.show_timing = False
         self.pockets = 0
         self.skipped = {}
         self.filleted = 0
@@ -304,6 +340,12 @@ class PocketResult(object):
             lines.append('{} region(s) were left solid because their outline came closer than '
                          'the edge margin, hole wall or rib width allows.'.format(unsafe))
         lines.extend('WARNING: ' + w for w in self.warnings)
+        lines.append('')
+        lines.append('Done in {:.1f} s.'.format(self.timer.total))
+        if self.show_timing:
+            for name, secs, detail in self.timer.stages:
+                lines.append('  {}: {:.1f} s{}'.format(
+                    name, secs, '  ({})'.format(detail) if detail else ''))
         return '\n'.join(lines)
 
 
@@ -373,6 +415,8 @@ def pocket_plate(entity, params):
     comp = body.parentComponent
     feats = comp.features
     result = PocketResult()
+    result.show_timing = params.get('timing', False)
+    timer = result.timer
     result.mass_before = body.volume
 
     is_parametric = design.designType == adsk.fusion.DesignTypes.ParametricDesignType
@@ -413,10 +457,18 @@ def pocket_plate(entity, params):
             face_layer.append({'poly': poly, 'curves': curves, 'geoms': None})
     if not face_layer:
         raise PocketError('Could not read the outline of the selected face.')
+    timer.lap('Reading the plate')
     # ...the rest are sections through the solid, so holes from the other
-    # side, counterbores, steps and side holes are kept clear as well.
-    slices, void_slices = _slice_layers(body, face, normal, model_to_sketch, thickness,
-                                        params['through'])
+    # side, counterbores, steps and side holes are kept clear as well. A
+    # plain flat plate with straight-through holes looks the same at every
+    # depth, so it doesn't need slicing.
+    if _is_simple_plate(body, face, normal, thickness):
+        slices, void_slices = [], []
+        timer.lap('Slicing the plate', 'not needed, simple flat plate')
+    else:
+        slices, void_slices = _slice_layers(body, face, normal, model_to_sketch, thickness,
+                                            params['through'])
+        timer.lap('Slicing the plate', '{} slices'.format(len(slices) + len(void_slices)))
     layers = [face_layer] + slices
     all_layers = layers + void_slices  # planner.sources index into this
 
@@ -431,8 +483,12 @@ def pocket_plate(entity, params):
                                 edge_wall=params['edge'], edge_cell_frac=params['edge_cells'])
     result.bridges = len(planner.patches)
     result.connectors = len(planner.connectors)
+    timer.lap('Planning the layout', '{} ribs'.format(len(planner.ribs)))
 
     # --- keep-out curves ----------------------------------------------------
+    # Fusion re-solves the sketch after every curve unless this is deferred;
+    # it is switched back on once everything is drawn.
+    sketch.isComputeDeferred = True
     circles = sketch.sketchCurves.sketchCircles
     for i, poly in enumerate(planner.loops):
         if i in planner.circles:
@@ -449,7 +505,6 @@ def pocket_plate(entity, params):
                     'cutouts' if planner.is_hole[i] else 'outlines'))
 
     # --- ribs ---------------------------------------------------------------
-    sketch.isComputeDeferred = True
     lines = sketch.sketchCurves.sketchLines
     half = params['rib'] / 2.0
     for a, b in planner.ribs:
@@ -467,11 +522,13 @@ def pocket_plate(entity, params):
     for c in planner.bosses:
         circles.addByCenterRadius(adsk.core.Point3D.create(c[0], c[1], 0), planner.boss_r)
     sketch.isComputeDeferred = False
+    timer.lap('Drawing the sketch', '{} curves'.format(sketch.sketchCurves.count))
 
     # --- choose pocket profiles --------------------------------------------
     to_sketch = _profile_space_converter(sketch)
     pocket_profiles = adsk.core.ObjectCollection.create()
-    for prof in sketch.profiles:
+    profiles = sketch.profiles
+    for prof in profiles:
         segs = []
         for ploop in prof.profileLoops:
             for pc in ploop.profileCurves:
@@ -481,6 +538,7 @@ def pocket_plate(entity, params):
             pocket_profiles.add(prof)
         else:
             result.skipped[c.reason] = result.skipped.get(c.reason, 0) + 1
+    timer.lap('Choosing pockets', '{} regions checked'.format(profiles.count))
     if pocket_profiles.count == 0:
         sketch.deleteMe()
         raise PocketError('No pockets fit with these settings. Try a smaller edge margin, hole wall, '
@@ -522,12 +580,26 @@ def pocket_plate(entity, params):
 
     if ext.bodies.count:
         body = ext.bodies.item(0)
+    timer.lap('Cutting')
 
     # --- corner fillets -----------------------------------------------------
     floor_tokens = [f.entityToken for f in ext.endFaces] if depth is not None else []
     corner_edges = _pocket_corner_edges(ext, body, normal, corner)
-    ok_count, failed = _fillet_edges(design, feats, [e.entityToken for e in corner_edges], corner)
-    result.filleted, result.fillet_failed = ok_count, failed
+    # Corners whose fillet clearly can't fit are left out up front, and ones
+    # that might clash with a neighbour are done last, so the big batch of
+    # normal corners succeeds as one fillet instead of failing and being
+    # retried piece by piece.
+    sure, unsure, no_fit = _sort_corners(corner_edges, normal, corner)
+    stats = {'attempts': 0}
+    # Tokens are taken now: the first fillet changes the body.
+    sure_tokens = [e.entityToken for e in sure]
+    unsure_tokens = [e.entityToken for e in unsure]
+    ok_a, fail_a = _fillet_edges(design, feats, sure_tokens, corner, stats=stats)
+    ok_b, fail_b = _fillet_edges(design, feats, unsure_tokens, corner, stats=stats)
+    result.filleted = ok_a + ok_b
+    result.fillet_failed = fail_a + fail_b + len(no_fit)
+    timer.lap('Corner fillets', '{} corners, {} fillet attempt(s)'.format(
+        len(corner_edges), stats['attempts']))
 
     # --- floor fillet -------------------------------------------------------
     if params['floor_fillet'] > 0 and floor_tokens:
@@ -540,6 +612,7 @@ def pocket_plate(entity, params):
         _, ffail = _fillet_edges(design, feats, tokens, params['floor_fillet'], tangent_chain=True)
         if ffail:
             result.warnings.append('{} floor edge(s) could not be filleted.'.format(ffail))
+        timer.lap('Floor fillets')
 
     result.mass_after = body.volume if body.isValid else result.mass_before
 
@@ -579,6 +652,38 @@ def _profile_space_converter(sketch):
         return out
 
     return convert
+
+
+def _is_simple_plate(body, face, normal, thickness):
+    """True when the body is a plain extrusion straight down from the selected
+    face: every face is either flat and parallel to it at the top or bottom,
+    a flat wall square to it, or a cylinder (hole) running straight through.
+    Every slice of such a plate matches the selected face, so slicing adds
+    nothing. Countersinks, counterbores, steps, chamfers, edge fillets or side
+    holes all make it non-simple, and the full slicing is used."""
+    if thickness is None:
+        return False
+    origin = face.pointOnFace
+    tol = 1e-4
+    for f in body.faces:
+        geom = f.geometry
+        st = geom.surfaceType
+        if st == adsk.core.SurfaceTypes.PlaneSurfaceType:
+            d = _face_normal(f).dotProduct(normal)
+            if abs(d) > 1.0 - 1e-6:
+                h = -origin.vectorTo(f.pointOnFace).dotProduct(normal)
+                if abs(h) > tol and abs(h - thickness) > tol:
+                    return False
+            elif abs(d) > 1e-6:
+                return False
+        elif st == adsk.core.SurfaceTypes.CylinderSurfaceType:
+            axis = adsk.core.Cylinder.cast(geom).axis
+            axis.normalize()
+            if abs(axis.dotProduct(normal)) < 1.0 - 1e-6:
+                return False
+        else:
+            return False
+    return True
 
 
 def _slice_layers(body, face, normal, model_to_sketch, plate_thickness, through):
@@ -695,6 +800,17 @@ def _offset_loop(sketch, curves, poly, is_hole, wall):
     step = min(wall * 0.25, L * 0.25)
     cands = [(mid[0] + nx * step, mid[1] + ny * step), (mid[0] - nx * step, mid[1] - ny * step)]
     cands.sort(key=lambda p: 0 if geo.point_in_segments(p, segs) != is_hole else 1)
+    if _try_offset(sketch, coll, cands, segs, is_hole, wall):
+        return True
+    if sketch.isComputeDeferred:
+        # Offsets normally work with the sketch compute deferred; if this one
+        # didn't, redo it the slow way rather than lose the wall.
+        sketch.isComputeDeferred = False
+        return _try_offset(sketch, coll, cands, segs, is_hole, wall)
+    return False
+
+
+def _try_offset(sketch, coll, cands, segs, is_hole, wall):
     for p in cands:
         try:
             created = sketch.offset(coll, adsk.core.Point3D.create(p[0], p[1], 0), wall)
@@ -778,12 +894,91 @@ def _add_fillet(feats, edges, radius, tangent_chain):
     return feats.filletFeatures.add(fi)
 
 
-def _fillet_edges(design, feats, tokens, radius, tangent_chain=False):
+def _vertical_line(e, normal):
+    line = adsk.core.Line3D.cast(e.geometry)
+    if not line:
+        return None
+    d = line.startPoint.vectorTo(line.endPoint)
+    if d.length < 1e-6:
+        return None
+    d.normalize()
+    return line if abs(d.dotProduct(normal)) >= 0.999 else None
+
+
+def _setback(e, radius):
+    """How far a fillet of ``radius`` on vertical edge ``e`` reaches along each
+    of its faces: r * tan(phi / 2), phi being the angle between the faces'
+    normals (90 degrees for a square pocket corner gives r)."""
+    line = adsk.core.Line3D.cast(e.geometry)
+    if not line or e.faces.count != 2:
+        return None
+    s, t = line.startPoint, line.endPoint
+    mid = adsk.core.Point3D.create((s.x + t.x) / 2.0, (s.y + t.y) / 2.0, (s.z + t.z) / 2.0)
+    ok1, n1 = e.faces.item(0).evaluator.getNormalAtPoint(mid)
+    ok2, n2 = e.faces.item(1).evaluator.getNormalAtPoint(mid)
+    if not (ok1 and ok2):
+        return None
+    phi = n1.angleTo(n2)
+    if phi >= math.pi - 1e-3:
+        return float('inf')
+    return radius * math.tan(phi / 2.0)
+
+
+def _sort_corners(edges, normal, radius):
+    """Split pocket corner edges into (sure, unsure, no_fit).
+
+    Along every flat side face of a pocket the fillets at its two vertical
+    corners need setback(a) + setback(b) of room. If even one corner's
+    setback is longer than the face (plus 10%), that fillet can't fit
+    whatever happens: no_fit. If only the two together don't fit, one of
+    them may still work: unsure, filleted after the rest. Curved faces
+    aren't measured, so corners on them count as sure; if the guess is
+    wrong, the split-and-retry fallback still catches it."""
+    setback, edge_ids = {}, set()
+    for e in edges:
+        edge_ids.add(e.tempId)
+        setback[e.tempId] = _setback(e, radius)
+    sure, unsure, no_fit = [], [], []
+    tol = 1e-4
+    for e in edges:
+        mine = setback[e.tempId]
+        if mine is None:
+            sure.append(e)
+            continue
+        verdict = 'sure'
+        for f in e.faces:
+            if f.geometry.surfaceType != adsk.core.SurfaceTypes.PlaneSurfaceType:
+                continue
+            verticals = [x for x in f.edges if x.tempId != e.tempId and _vertical_line(x, normal)]
+            if len(verticals) != 1:
+                continue  # not a simple side face; don't guess
+            other = verticals[0]
+            bend = _setback(other, 1.0)
+            if bend is None or bend < 0.01:
+                continue  # the face runs smoothly on into the next one: no hard limit
+            a = adsk.core.Line3D.cast(e.geometry).startPoint
+            b = adsk.core.Line3D.cast(other.geometry).startPoint
+            v = a.vectorTo(b)
+            along = v.dotProduct(normal)
+            room = math.sqrt(max(v.length ** 2 - along ** 2, 0.0))
+            theirs = (setback.get(other.tempId) or 0.0) if other.tempId in edge_ids else 0.0
+            if mine > room * 1.1 + tol:
+                verdict = 'no_fit'
+                break
+            if mine + theirs > room + tol:
+                verdict = 'unsure'
+        {'sure': sure, 'unsure': unsure, 'no_fit': no_fit}[verdict].append(e)
+    return sure, unsure, no_fit
+
+
+def _fillet_edges(design, feats, tokens, radius, tangent_chain=False, stats=None):
     """Fillet as many edges as possible. Tries all at once; if Fusion rejects
     the set, splits it in half recursively so only the offending edges are
     left out. Returns (filleted, failed)."""
     if not tokens:
         return 0, 0
+    if stats is not None:
+        stats['attempts'] = stats.get('attempts', 0) + 1
 
     def resolve(toks):
         out = []
@@ -806,6 +1001,6 @@ def _fillet_edges(design, feats, tokens, radius, tangent_chain=False):
         if len(tokens) == 1:
             return 0, 1
     mid = len(tokens) // 2
-    a_ok, a_fail = _fillet_edges(design, feats, tokens[:mid], radius, tangent_chain)
-    b_ok, b_fail = _fillet_edges(design, feats, tokens[mid:], radius, tangent_chain)
+    a_ok, a_fail = _fillet_edges(design, feats, tokens[:mid], radius, tangent_chain, stats)
+    b_ok, b_fail = _fillet_edges(design, feats, tokens[mid:], radius, tangent_chain, stats)
     return a_ok + b_ok, a_fail + b_fail
