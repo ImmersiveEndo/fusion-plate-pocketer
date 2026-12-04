@@ -13,6 +13,9 @@ cutter/corner radius, and the add-in will:
      big enough for the cutter) and cut them,
   5. fillet every internal pocket corner with the cutter radius (and
      optionally the pocket floor).
+
+Copyright (C) 2026 Adit Sood. Developed for FTC Team 26438 CROWN.
+Licensed under the GNU GPL v3.0; see LICENSE.
 """
 import math
 import os

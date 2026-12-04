@@ -2,6 +2,8 @@
 
 Select a plate, choose how much material to leave around the edge and holes, and the add-in pockets it and fillets the pocket corners for you.
 
+Built by Adit Sood for FTC Team 26438 CROWN.
+
 ## Install
 
 1. Download `PlatePocketer.zip` from the [latest release](https://github.com/ImmersiveEndo/fusion-plate-pocketer/releases/latest) and unzip it somewhere permanent, like Documents. Fusion loads it from that folder every time.
@@ -72,6 +74,6 @@ The connectivity tests rasterise the cut plate and check that no piece is left f
 
 ## License
 
-Copyright (C) 2026 ImmersiveEndo
+Copyright (C) 2026 Adit Sood
 
 Plate Pocketer is free software: you can redistribute it and/or modify it under the terms of the [GNU General Public License v3.0](LICENSE). Anyone can use, change and share it. Any version that is shared, modified or not, must stay under the same license with its source code available.
