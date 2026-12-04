@@ -55,7 +55,7 @@ The result is a hidden `Pocket Layout` sketch, a `Plate Pockets` extrude-cut and
 6. **Strong connections**: grid and Voronoi patterns don't know where your holes are. A hole's wall ring could end up floating in a pocket, or held on only by a tangent touch with a neighbouring ring or a rib. Three steps make every hole solidly held:
    - **Weak joints become bridges.** Where two rings, a ring and the edge, or a ring and a rib only just touch, overlap by a hair or miss by less than a cutter can fit through, a solid bridge fills the gap. It's widened until the pocket left on either side is wide enough to cut and fillet cleanly.
    - **Nothing floats.** Any piece not tied to the outer wall gets the shortest connector rib that doesn't cross a void, nearest first, so chains of holes link up.
-   - **Two connections per hole.** Every hole needs at least two strong connections to ribs or the plate edge, at least 90° apart, so it's held from two different sides. A neighbouring hole doesn't count, and neither does a rib that only grazes the ring. Missing connections get connector ribs, chosen to avoid running alongside a wall.
+   - **Two connections per hole.** Every hole needs at least two strong connections to ribs or the plate edge, at least 90Â° apart, so it's held from two different sides. A neighbouring hole doesn't count, and neither does a rib that only grazes the ring. Missing connections get connector ribs, chosen to avoid running alongside a wall.
 
    The summary dialog says how many bridges and connectors were added. In Open mode with a floor, bosses can stand on the floor, so connectors are skipped there.
 7. **Fillets**: every vertical *internal* edge of the cut is filleted with the corner radius. Outside corners stay sharp because a cutter can make those. If Fusion rejects a fillet, the edge set is split in half recursively, so only the problem corners are skipped. The summary dialog reports any skipped corners.
@@ -68,7 +68,7 @@ The geometry module is pure Python and does not need Fusion to run its tests:
 python -m unittest discover tests
 ```
 
-The connectivity tests rasterise the cut plate and check that no piece is left floating, nothing hangs by a thin neck, and cutting away any single 60° wedge of material around a hole still leaves it attached. They need numpy, scipy and matplotlib, and are skipped without them.
+The connectivity tests rasterise the cut plate and check that no piece is left floating, nothing hangs by a thin neck, and cutting away any single 60Â° wedge of material around a hole still leaves it attached. They need numpy, scipy and matplotlib, and are skipped without them.
 
 ## License
 
