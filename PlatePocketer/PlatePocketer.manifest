@@ -1,0 +1,13 @@
+{
+  "autodeskProduct": "Fusion360",
+  "type": "addin",
+  "id": "046cb2a3-c391-43d8-8288-d232fb65cb7a",
+  "author": "ImmersiveEndo",
+  "description": {
+    "": "Automatically pockets and fillets plates: wall offset around edges and holes, truss/infill ribs, cutter-radius corner fillets."
+  },
+  "version": "1.0.0",
+  "runOnStartup": false,
+  "supportedOS": "windows|mac",
+  "editEnabled": true
+}
