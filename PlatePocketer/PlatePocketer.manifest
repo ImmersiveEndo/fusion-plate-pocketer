@@ -4,7 +4,7 @@
   "id": "046cb2a3-c391-43d8-8288-d232fb65cb7a",
   "author": "Adit Sood",
   "description": {
-    "": "Automatically pockets and fillets plates in several rib patterns, with solid walls around the edge and holes and cutter-radius corner fillets. Developed for FTC Team 26438 CROWN."
+    "": "Automatically pockets and fillets plates in several rib patterns, with solid walls around the edge and holes and cutter-radius corner fillets. Made by FTC Team 26438 CROWN."
   },
   "version": "1.1.0",
   "runOnStartup": false,

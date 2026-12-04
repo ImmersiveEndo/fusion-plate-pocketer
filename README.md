@@ -2,7 +2,7 @@
 
 Select a plate, choose how much material to leave around the edge and holes, and the add-in pockets it and fillets the pocket corners for you.
 
-Built by Adit Sood for FTC Team 26438 CROWN.
+Made by FTC Team 26438 CROWN.
 
 ## Install
 

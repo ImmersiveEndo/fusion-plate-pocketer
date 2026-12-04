@@ -20,7 +20,7 @@ The planner works like this:
    ``wall`` away from every plate edge and hole, stay out of every rib and be
    big enough for the cutter (inscribed radius > corner radius).
 
-Copyright (C) 2026 Adit Sood. Developed for FTC Team 26438 CROWN.
+Copyright (C) 2026 Adit Sood. Made by FTC Team 26438 CROWN.
 Licensed under the GNU GPL v3.0; see LICENSE.
 """
 import math
