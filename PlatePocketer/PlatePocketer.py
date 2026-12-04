@@ -158,9 +158,9 @@ class _CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                          'Fillet between pocket walls and floor (0 = none, ball/bull-nose cutters).')
             ffil.isVisible = False
             inputs.addBoolValueInput('preview', 'Live preview', True, '', False)
-            advanced = inputs.addGroupCommandInput('advanced', 'Advanced')
-            advanced.isExpanded = False
-            timing = advanced.children.addBoolValueInput('timing', 'Show timing details', True, '', False)
+            # Kept at the top level: inputs inside a collapsible group made
+            # Fusion grey out OK until the plate was selected twice.
+            timing = inputs.addBoolValueInput('timing', 'Show timing details', True, '', False)
             timing.tooltip = ('Adds how long each step took to the summary at the end. '
                               'Useful for reporting a slow plate.')
 
@@ -176,7 +176,13 @@ class _CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
 
 class _InputChangedHandler(adsk.core.InputChangedEventHandler):
     def notify(self, args):
-        inputs = args.inputs
+        try:
+            self._update(args.input.parentCommand.commandInputs)
+        except Exception:
+            pass  # visibility tweaks only; never block the dialog
+
+    @staticmethod
+    def _update(inputs):
         through = inputs.itemById('through').value
         inputs.itemById('floor').isVisible = not through
         inputs.itemById('floorFillet').isVisible = not through
@@ -260,19 +266,9 @@ def _read_inputs(inputs):
         'through': through,
         'floor': 0.0 if through else inputs.itemById('floor').value,
         'floor_fillet': 0.0 if through else inputs.itemById('floorFillet').value,
-        'timing': _bool_input(inputs, 'timing'),
+        'timing': inputs.itemById('timing').value,
     }
     return entity, params
-
-
-def _bool_input(inputs, id_):
-    """Read a checkbox that may sit inside the Advanced group."""
-    vi = inputs.itemById(id_)
-    if not vi:
-        group = adsk.core.GroupCommandInput.cast(inputs.itemById('advanced'))
-        vi = group.children.itemById(id_) if group else None
-    vi = adsk.core.BoolValueCommandInput.cast(vi)
-    return bool(vi and vi.value)
 
 
 # ---------------------------------------------------------------------------

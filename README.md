@@ -32,7 +32,7 @@ Works on Windows and Mac with no extra installs.
 | Through pockets / Floor thickness | Cut down to the plate's bottom face, or leave a floor of this thickness. |
 | Floor fillet | Optional fillet between the pocket walls and the floor (for blind pockets). |
 | Live preview | Shows the result before you click OK (slower on big plates). |
-| Advanced → Show timing details | Adds how long each step took to the summary. Handy for reporting a slow plate: screenshot the summary and include it in your report. |
+| Show timing details | Adds how long each step took to the summary. Handy for reporting a slow plate: screenshot the summary and include it in your report. |
 
 The result is a hidden `Pocket Layout` sketch, a `Plate Pockets` extrude-cut and `Pocket Fillets`, grouped in the timeline. To change the layout, undo and run the command again with new settings. You can also edit the sketch by hand. The summary at the end says how long the run took.
 
