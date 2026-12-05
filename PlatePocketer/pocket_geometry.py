@@ -234,10 +234,22 @@ def tri_lattice(bbox, spacing):
     x0 = xmin + ((xmax - xmin) - (cols - 1) * spacing) / 2.0
     pts = []
     for j in range(rows):
-        shift = spacing / 2.0 if j % 2 else 0.0
+        stagger = spacing / 2.0 if j % 2 else 0.0
         for i in range(cols):
-            pts.append((x0 + i * spacing + shift - spacing / 4.0, y0 + j * h))
+            pts.append((x0 + i * spacing + stagger - spacing / 4.0, y0 + j * h))
     return pts
+
+
+def _pattern_shift(seed):
+    """Offset (fractions of a cell along the pattern's two axes) for a
+    non-symmetric pattern. Values near 0 and 1/2 are avoided: those keep
+    the layout symmetric about the plate centre."""
+    rng = random.Random(seed * 7919 + 101)
+
+    def pick():
+        f = rng.uniform(0.15, 0.35)
+        return f if rng.random() < 0.5 else 1.0 - f
+    return (pick(), pick())
 
 
 # --------------------------------------------------------------------------
@@ -549,7 +561,11 @@ class PocketPlanner(object):
     cell_size:      max pocket span (standard) / grid or cell size (patterns)
     angle_deg:      extra rotation for grid patterns (added to the auto angle
                     that aligns the pattern with the plate's longest edge)
-    seed:           random seed for the Voronoi pattern
+    seed:           random seed for the Voronoi pattern, and for the offset of
+                    a non-symmetric pattern
+    symmetric:      Grid patterns (isogrid, orthogrid, honeycomb) are centred
+                    on the plate, so a symmetric plate gets a symmetric layout. False moves the
+                    pattern off-centre by an amount chosen from ``seed``.
     min_pocket:     smallest pocket width worth cutting
     edge_wall:      material left along the plate's outer outline (defaults
                     to ``wall``); a thicker border keeps pockets toward the
@@ -563,7 +579,7 @@ class PocketPlanner(object):
     def __init__(self, layers, wall, rib_width, corner_radius,
                  strategy=STRATEGY_STANDARD, cell_size=0.0, angle_deg=0.0, seed=1,
                  min_pocket=0.0, connect_islands=True, void_layers=(), edge_wall=None,
-                 edge_cell_frac=0.0):
+                 edge_cell_frac=0.0, symmetric=True):
         self.wall = float(wall)
         self.edge_wall = float(edge_wall) if edge_wall else self.wall
         self.edge_cell_frac = float(edge_cell_frac)
@@ -573,6 +589,8 @@ class PocketPlanner(object):
         self.max_span = float(cell_size)
         self.angle_deg = float(angle_deg)
         self.seed = int(seed)
+        self.symmetric = bool(symmetric)
+        self.shift = (0.0, 0.0) if self.symmetric else _pattern_shift(self.seed)
         self.min_clearance = max(self.corner_r * 1.02, float(min_pocket) / 2.0)
         self.boss_r = 0.8 * self.rib
 
@@ -1348,9 +1366,18 @@ class PocketPlanner(object):
     def _centre(self):
         return ((self.bbox[0] + self.bbox[2]) / 2.0, (self.bbox[1] + self.bbox[3]) / 2.0)
 
-    def _plan_lines(self, angles, spacing):
-        """Families of parallel full-length ribs through the plate centre."""
+    def _origin(self, spacing):
+        """Where a grid pattern is anchored: the plate centre, or moved off
+        it (in the pattern's own rotated frame) when not symmetric."""
         cx, cy = self._centre()
+        u, v = self.shift[0] * spacing, self.shift[1] * spacing
+        t = self.base_angle
+        return (cx + u * math.cos(t) - v * math.sin(t), cy + u * math.sin(t) + v * math.cos(t))
+
+    def _plan_lines(self, angles, spacing):
+        """Families of parallel full-length ribs through the plate centre
+        (or the shifted origin)."""
+        cx, cy = self._origin(spacing)
         reach = self.diag / 2.0 + spacing
         k = int(reach / spacing) + 1
         for ang in angles:
@@ -1374,7 +1401,7 @@ class PocketPlanner(object):
 
     def _lattice(self, spacing, angle, margin):
         """Triangular lattice (rotated by ``angle``) covering the plate."""
-        cx, cy = self._centre()
+        cx, cy = self._origin(spacing)
         e1 = (math.cos(angle) * spacing, math.sin(angle) * spacing)
         e2 = (math.cos(angle + math.pi / 3.0) * spacing, math.sin(angle + math.pi / 3.0) * spacing)
         reach = self.diag / 2.0 + margin

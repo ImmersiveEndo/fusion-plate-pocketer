@@ -276,6 +276,37 @@ BIG_PLATE = [rect(0, 0, 40, 20)] +     [circle(x, y, 0.25) for x in (2, 10, 20, 
      circle(34, 12, 0.25)]
 
 
+class SymmetryTests(unittest.TestCase):
+    """PLATE + HOLES is mirror-symmetric about x = 10."""
+
+    @staticmethod
+    def mirror_share(planner, tol=0.02):
+        """Share of ribs that have a mirror-image rib (about x = 10)."""
+        def close(r, q):
+            (a, b), (c, d) = r, q
+            return ((geo.dist(a, c) < tol and geo.dist(b, d) < tol)
+                    or (geo.dist(a, d) < tol and geo.dist(b, c) < tol))
+        ribs = planner.ribs
+        hits = sum(1 for a, b in ribs
+                   if any(close(((20 - a[0], a[1]), (20 - b[0], b[1])), q) for q in ribs))
+        return hits / float(len(ribs))
+
+    def test_symmetric_by_default_and_off_centre_when_asked(self):
+        for strategy in (geo.STRATEGY_ORTHOGRID, geo.STRATEGY_ISOGRID, geo.STRATEGY_HONEYCOMB):
+            args = ([[PLATE] + HOLES], 0.4, 0.3, 0.16, strategy, 3.0)
+            self.assertGreater(self.mirror_share(geo.PocketPlanner(*args)), 0.85, strategy)
+            for seed in (1, 2, 3):
+                p = geo.PocketPlanner(*args, seed=seed, symmetric=False)
+                self.assertLess(self.mirror_share(p), 0.6, (strategy, seed))
+                self.assertTrue(p.ribs)
+
+    def test_offsets_differ_by_seed(self):
+        self.assertNotEqual(geo._pattern_shift(1), geo._pattern_shift(2))
+        for seed in range(50):
+            for f in geo._pattern_shift(seed):
+                self.assertTrue(0.1 < f < 0.4 or 0.6 < f < 0.9, f)
+
+
 @unittest.skipIf(raster_check is None, 'numpy/scipy/matplotlib not installed')
 class ConnectivityTests(unittest.TestCase):
     """Physical check: rasterise what would be cut and make sure every piece of

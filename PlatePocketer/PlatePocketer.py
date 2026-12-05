@@ -136,8 +136,14 @@ class _CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
             angle.tooltip = ('Grids are aligned to the longest straight edge of the plate; '
                              'this rotates them further.')
             angle.isVisible = False
+            sym = inputs.addBoolValueInput('symmetric', 'Symmetric pattern', True, '', True)
+            sym.tooltip = ('Centres the pattern on the plate, so a symmetric plate gets a '
+                           'symmetric layout. Untick to move the pattern off-centre; change '
+                           'the random seed to try other positions.')
+            sym.isVisible = False  # grids only
             seed = inputs.addIntegerSpinnerCommandInput('seed', 'Random seed', 0, 99999, 1, 1)
-            seed.tooltip = 'Change to get a different Voronoi pattern.'
+            seed.tooltip = ('Change to get a different Voronoi pattern, or a different '
+                            'off-centre position when the pattern is not symmetric.')
             seed.isVisible = False
             value('corner', 'Corner radius', '1.6 mm',
                   'Pocket corner fillet radius. Set to your end mill radius (or a bit more).')
@@ -193,7 +199,11 @@ class _InputChangedHandler(adsk.core.InputChangedEventHandler):
         inputs.itemById('span').isVisible = strategy not in (geo.STRATEGY_OPEN, geo.STRATEGY_TRUSS)
         inputs.itemById('angle').isVisible = strategy in _GRID_STRATEGIES
         inputs.itemById('edgeCells').isVisible = strategy in _GRID_STRATEGIES
-        inputs.itemById('seed').isVisible = strategy == geo.STRATEGY_VORONOI
+        can_shift = strategy in _GRID_STRATEGIES
+        symmetric = inputs.itemById('symmetric').value
+        inputs.itemById('symmetric').isVisible = can_shift
+        inputs.itemById('seed').isVisible = (strategy == geo.STRATEGY_VORONOI
+                                             or (can_shift and not symmetric))
 
 
 class _ValidateHandler(adsk.core.ValidateInputsEventHandler):
@@ -260,6 +270,7 @@ def _read_inputs(inputs):
         'corner': inputs.itemById('corner').value,
         'angle_deg': math.degrees(inputs.itemById('angle').value),
         'seed': inputs.itemById('seed').value,
+        'symmetric': inputs.itemById('symmetric').value,
         'min_pocket': inputs.itemById('minPocket').value,
         'edge': inputs.itemById('edge').value,
         'edge_cells': inputs.itemById('edgeCells').value / 100.0,
@@ -476,7 +487,8 @@ def pocket_plate(entity, params):
                                 params['angle_deg'], params['seed'], params['min_pocket'],
                                 connect_islands=connect,
                                 void_layers=[[e['poly'] for e in layer] for layer in void_slices],
-                                edge_wall=params['edge'], edge_cell_frac=params['edge_cells'])
+                                edge_wall=params['edge'], edge_cell_frac=params['edge_cells'],
+                                symmetric=params['symmetric'])
     result.bridges = len(planner.patches)
     result.connectors = len(planner.connectors)
     timer.lap('Planning the layout', '{} ribs'.format(len(planner.ribs)))

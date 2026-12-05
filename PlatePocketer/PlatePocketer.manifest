@@ -6,7 +6,7 @@
   "description": {
     "": "Automatically pockets and fillets plates in several rib patterns, with solid walls around the edge and holes and cutter-radius corner fillets. Made by FTC Team 26438 CROWN."
   },
-  "version": "1.2.0",
+  "version": "1.3.0",
   "runOnStartup": false,
   "supportedOS": "windows|mac",
   "editEnabled": true

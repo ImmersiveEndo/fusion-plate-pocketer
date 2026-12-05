@@ -25,7 +25,8 @@ Works on Windows and Mac with no extra installs.
 | Rib width | Width of the ribs between pockets. |
 | Cell size / max span | Standard: the target spacing of the infill ribs. Grids and Voronoi: the size of each cell. |
 | Pattern rotation | Grids only. Grids line up with the plate's longest straight edge; this rotates them further. |
-| Random seed | Voronoi only. Change it to get a different pattern. |
+| Symmetric pattern | Grids only. On: the pattern is centred on the plate, so a symmetric plate gets a symmetric layout. Off: the pattern is moved off-centre. |
+| Random seed | Voronoi: change it to get a different pattern. With *Symmetric pattern* off: change it to try other off-centre positions. |
 | Corner radius | Fillet radius for the inside corners of the pockets. Set it to your end mill radius or a little more. |
 | Min pocket width | Regions narrower than this stay solid instead of becoming sliver pockets. |
 | Fill partial edge cells under (%) | Grids only. Where the plate edge cuts a grid cell, the leftover piece stays solid if it's smaller than this share of a full cell. 0 pockets every piece. |
