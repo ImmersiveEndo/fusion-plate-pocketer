@@ -868,12 +868,18 @@ class PocketPlanner(object):
                 out.extend((p, 0.0) for p in sample_segment(a, b, max(step, dist(a, b) / 24.0)))
             return out
 
+        aligned_dirs = self._pattern_dirs()
+
         def candidates(srcs, tgts):
             out = []
             for s, void_r in srcs:
                 for a, b, node in tgts:
                     q = closest_point_on_seg(s, a, b)
                     out.append((dist(s, q) - void_r, s, q, void_r, node))
+                if void_r > 0:  # a hole: also try along the pattern's ribs
+                    for q, node in self._ray_hit_nodes(s, tgts, None, aligned_dirs):
+                        out.append(((dist(s, q) - void_r) * self.ALIGNED_BONUS,
+                                    s, q, void_r, node))
             out.sort(key=lambda c: c[0])
             return out
 
@@ -1005,7 +1011,7 @@ class PocketPlanner(object):
         h = self.rib / 2.0
         nL = len(self.loops)
         rib_idx = SegIndex(self.ribs, self.cell) if self.ribs else None
-        done = set(frozenset(q['links']) for q in self.patches)
+        done = set((frozenset(q['links']), q.get('side', 0)) for q in self.patches)
         step = max(min(self.wall, self.edge_wall, self.rib if self.rib > 0 else self.wall) / 2.0, 1e-3)
         pinches = []
 
@@ -1022,12 +1028,28 @@ class PocketPlanner(object):
                         sa, sb = self.index.segs[sid]
                         q = closest_point_on_seg(pt, sa, sb)
                         d = dist(pt, q)
-                        if (i, j) not in best or d < best[(i, j)][0]:
-                            best[(i, j)] = (d, pt, q)
-        for (i, j), (d, pt, q) in best.items():
+                        best.setdefault((i, j), []).append((d, pt, q))
+        for (i, j), cands in best.items():
             wi, wj = self.loop_wall[i], self.loop_wall[j]
-            if wi + wj - self.rib < d < wi + wj + G and d > 1e-6:
-                pinches.append((pt, q, i, j))
+            # A hole near the plate edge can pinch against it on more than
+            # one side (a hole tucked into a corner touches both edges):
+            # bridge each side, at least 60 degrees apart. Two holes only
+            # ever pinch in one place.
+            many = self.is_hole[i] != self.is_hole[j]
+            kept = []
+            for d, pt, q in sorted(cands, key=lambda t: t[0]):
+                if not (wi + wj - self.rib < d < wi + wj + G and d > 1e-6):
+                    if not kept and d <= wi + wj - self.rib:
+                        break  # already fused solid at its closest point
+                    continue
+                ang = math.atan2(q[1] - pt[1], q[0] - pt[0])
+                if any(abs((ang - a2 + math.pi) % (2 * math.pi) - math.pi) < math.radians(60)
+                       for a2 in kept):
+                    continue
+                kept.append(ang)
+                pinches.append((pt, q, i, j, len(kept) - 1))
+                if not many:
+                    break
 
         # ring <-> rib (a rib grazing a ring or passing just outside it)
         for k, (a, b) in enumerate(self.ribs):
@@ -1046,15 +1068,16 @@ class PocketPlanner(object):
                 w = self.loop_wall[j]
                 inside = point_in_segments(pt, loop_segments(self.loops[j]))
                 if not inside and w - h < d < w + h + G:
-                    pinches.append((q, pt, j, nL + k))
+                    pinches.append((q, pt, j, nL + k, 0))
 
-        for pA, pB, nA, nB in sorted(pinches, key=lambda t: dist(t[0], t[1])):
-            key = frozenset((nA, nB))
+        for pA, pB, nA, nB, side in sorted(pinches, key=lambda t: dist(t[0], t[1])):
+            key = (frozenset((nA, nB)), side)
             if key in done:
                 continue
             done.add(key)
             patch = self._make_bridge(pA, pB, nA, nB, G, rib_idx)
             if patch:
+                patch['side'] = side
                 self.patches.append(patch)
 
     def _make_bridge(self, pA, pB, nA, nB, G, rib_idx):
@@ -1136,9 +1159,64 @@ class PocketPlanner(object):
 
     def hole_connections(self, i):
         """Directions (radians, seen from the hole's centre) of the strong
-        connections tying hole i's wall ring to the rest of the plate: ribs
-        landing on the ring with their full width, the edge band overlapping
-        it by at least a rib width, and bridges to a rib or the edge.
+        connections tying hole i's wall ring to the rest of the plate."""
+        c = self._loop_centre(i)
+        return [math.atan2(q[1] - c[1], q[0] - c[0]) for q in self._connection_points(i)]
+
+    def cluster_connections(self, members):
+        """Directions, seen from the cluster's centre, of the strong
+        connections tying a group of fused hole rings to the rest of the plate."""
+        c = self._cluster_centre(members)
+        return [math.atan2(q[1] - c[1], q[0] - c[0])
+                for i in members for q in self._connection_points(i)]
+
+    def hole_is_held(self, i):
+        """Is hole i (with any rings fused to it) held from two sides?"""
+        for members in self._hole_clusters():
+            if i in members:
+                return self._spread_ok(self.cluster_connections(members))
+        return True
+
+    def _cluster_centre(self, members):
+        cs = [self._loop_centre(i) for i in members]
+        return (sum(p[0] for p in cs) / len(cs), sum(p[1] for p in cs) / len(cs))
+
+    def _hole_clusters(self):
+        """Hole rings fused into one solid piece: overlapping by at least a
+        rib width, or joined by a solid bridge. A tight row of holes (a
+        goBILDA-style pattern, say) is one piece and only needs holding as one."""
+        holes = [i for i in range(len(self.loops)) if self.is_hole[i]]
+        parent = dict((i, i) for i in holes)
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        step = max(min(self.wall, self.rib if self.rib > 0 else self.wall) / 2.0, 1e-3)
+        for i in holes:
+            for a, b in loop_segments(self.loops[i]):
+                for pt in sample_segment(a, b, step):
+                    for sid in self.index.ids_within(pt, self.loop_wall[i] + self.max_wall):
+                        j = self.seg_loop[sid]
+                        if j != i and self.is_hole[j] and find(i) != find(j) and                                 self._loops_strongly_joined_at(pt, i, j, sid):
+                            parent[find(i)] = find(j)
+        nL = len(self.loops)
+        for patch in self.patches:
+            a, b = patch['links']
+            if a < nL and b < nL and self.is_hole[a] and self.is_hole[b]:
+                parent[find(a)] = find(b)
+        groups = {}
+        for i in holes:
+            groups.setdefault(find(i), []).append(i)
+        return sorted(groups.values())
+
+    def _connection_points(self, i):
+        """Where the strong connections tying hole i's wall ring to the rest
+        of the plate land: ribs landing on the ring with their full width,
+        the edge band overlapping it by at least a rib width, and bridges to
+        a rib or the edge.
 
         A neighbouring hole doesn't count: two rings fused together would
         otherwise "connect" each other while the pair hangs off one rib."""
@@ -1169,29 +1247,30 @@ class PocketPlanner(object):
             for k in range(1, len(pts)):
                 cur = zone(pts[k])
                 if cur != prev:
-                    q = pts[k]
-                    dirs.append(math.atan2(q[1] - c[1], q[0] - c[0]))
+                    dirs.append(pts[k])
                 prev = cur
 
-        best = {}
+        # Edge band overlap: every 10 degrees of the ring that is fused into
+        # the band counts, so a hole sunk into a corner (or along an edge) is
+        # held from all the sides it is fused on, not just one.
+        seen = set()
         for a, b in segs:
             for pt in sample_segment(a, b, step):
                 for sid in self.index.ids_within(pt, w + self.max_wall):
                     j = self.seg_loop[sid]
                     if j != i and not self.is_hole[j] and                             self._loops_strongly_joined_at(pt, i, j, sid):
-                        sa, sb = self.index.segs[sid]
-                        d = dist_point_seg(pt, sa, sb)
-                        if j not in best or d < best[j][0]:
-                            best[j] = (d, pt)
-        for d, pt in best.values():
-            dirs.append(math.atan2(pt[1] - c[1], pt[0] - c[0]))
+                        key = int(math.degrees(math.atan2(pt[1] - c[1], pt[0] - c[0])) // 10)
+                        if key not in seen:
+                            seen.add(key)
+                            dirs.append(pt)
+                        break
 
         for patch in self.patches:
             other = [n for n in patch['links'] if n != i]
             if i in patch['links'] and other and                     (other[0] >= len(self.loops) or not self.is_hole[other[0]]):
                 px = sum(p[0] for p in patch['poly']) / 4.0
                 py = sum(p[1] for p in patch['poly']) / 4.0
-                dirs.append(math.atan2(py - c[1], px - c[0]))
+                dirs.append((px, py))
         return dirs
 
     @staticmethod
@@ -1217,9 +1296,15 @@ class PocketPlanner(object):
 
     def _ray_hits(self, s, targets, skip_node, count):
         """First target segment hit by each of ``count`` rays cast from s."""
+        angles = [2.0 * math.pi * k / count for k in range(count)]
+        return [q for q, _ in self._ray_hit_nodes(s, targets, skip_node, angles)]
+
+    @staticmethod
+    def _ray_hit_nodes(s, targets, skip_node, angles):
+        """(point, node) of the first target hit by a ray from s along each
+        angle."""
         hits = []
-        for k in range(count):
-            ang = 2.0 * math.pi * k / count
+        for ang in angles:
             dx, dy = math.cos(ang), math.sin(ang)
             best = None
             for a, b, node in targets:
@@ -1231,11 +1316,27 @@ class PocketPlanner(object):
                     continue
                 t = ((a[0] - s[0]) * ey - (a[1] - s[1]) * ex) / den
                 v = ((a[0] - s[0]) * dy - (a[1] - s[1]) * dx) / den
-                if t > 1e-6 and 0.0 <= v <= 1.0 and (best is None or t < best):
-                    best = t
+                if t > 1e-6 and 0.0 <= v <= 1.0 and (best is None or t < best[0]):
+                    best = (t, node)
             if best is not None:
-                hits.append((s[0] + dx * best, s[1] + dy * best))
+                hits.append(((s[0] + dx * best[0], s[1] + dy * best[0]), best[1]))
         return hits
+
+    # A connector that follows the pattern's own rib directions looks like
+    # part of the pattern; one at an arbitrary angle looks like a mistake.
+    # Prefer it unless it is much longer than the shortest option.
+    ALIGNED_BONUS = 0.75
+
+    def _pattern_dirs(self):
+        """Rib directions of a grid pattern (all of them, both ways), or []."""
+        t = self.base_angle
+        if self.strategy == STRATEGY_ISOGRID:
+            return [t + k * math.pi / 3.0 for k in range(6)]
+        if self.strategy == STRATEGY_ORTHOGRID:
+            return [t + k * math.pi / 2.0 for k in range(4)]
+        if self.strategy == STRATEGY_HONEYCOMB:
+            return [t + math.pi / 6.0 + k * math.pi / 3.0 for k in range(6)]
+        return []
 
     def _hugs_wall(self, s, q, void_r, src):
         """Would rib s->q run alongside a wall (leaving a sliver of pocket
@@ -1258,49 +1359,55 @@ class PocketPlanner(object):
         return close > 0.25 * len(inner)
 
     def _ensure_two_connections(self):
-        """Every hole ring gets at least two strong connections, at least 90
-        degrees apart, so no hole hangs off a single rib or a tangent touch."""
+        """Every hole ring - or group of rings fused into one piece - gets at
+        least two strong connections, at least 90 degrees apart, so nothing
+        hangs off a single rib or a tangent touch."""
         nL = len(self.loops)
         targets = []
         for j in range(nL):
             if not self.is_hole[j]:  # the plate edge, never another hole
                 targets.extend((a, b, j) for a, b in loop_segments(self.loops[j]))
-        for i in range(nL):
-            if not self.is_hole[i]:
-                continue
-            c = self._loop_centre(i)
-            w = self.loop_wall[i]
-            own = SegIndex(loop_segments(self.loops[i]), self.cell)
-            if i in self.circles:
-                srcs = [(self.circles[i][0], self.circles[i][1])]
-            else:
-                l = self.loops[i]
-                stride = max(1, len(l) // 48)
-                srcs = [(l[k], 0.0) for k in range(0, len(l), stride)]
+        aligned_dirs = self._pattern_dirs()
+        for members in self._hole_clusters():
+            c = self._cluster_centre(members)
+            own_segs = [sg for i in members for sg in loop_segments(self.loops[i])]
+            own = SegIndex(own_segs, self.cell)
+            w = max(self.loop_wall[i] for i in members)
+            srcs = []
+            for i in members:
+                if i in self.circles:
+                    srcs.append((self.circles[i][0], self.circles[i][1], i))
+                else:
+                    l = self.loops[i]
+                    stride = max(1, len(l) // 48)
+                    srcs.extend((l[k], 0.0, i) for k in range(0, len(l), stride))
             for _ in range(3):
-                dirs = self.hole_connections(i)
+                dirs = self.cluster_connections(members)
                 if self._spread_ok(dirs):
                     break
                 cands = []
                 tg = targets + [(a, b, nL + k) for k, (a, b) in enumerate(self.ribs)
                                 if k not in self.hole_links]
-                for s, void_r in srcs:
+                for s, void_r, src in srcs:
                     # closest point on every target, plus the first structure
                     # hit by rays cast all round the hole (so a hole whose
-                    # nearest targets are all blocked still finds a spoke)
-                    pts = [closest_point_on_seg(s, a, b) for a, b, node in tg if node != i]
-                    pts.extend(self._ray_hits(s, tg, i, 24))
-                    for q in pts:
+                    # nearest targets are all blocked still finds a spoke),
+                    # plus rays along the pattern's own directions
+                    pts = [(closest_point_on_seg(s, a, b), 1.0) for a, b, node in tg]
+                    pts.extend((q, 1.0) for q in self._ray_hits(s, tg, None, 24))
+                    pts.extend((q, self.ALIGNED_BONUS)
+                               for q, _ in self._ray_hit_nodes(s, tg, None, aligned_dirs))
+                    for q, f in pts:
                         if own.any_within(q, w + 1e-6):
-                            continue  # already part of this hole's ring
+                            continue  # already part of this piece's rings
                         ang = math.atan2(q[1] - c[1], q[0] - c[0])
                         if dirs and min(abs((ang - d + math.pi) % (2 * math.pi) - math.pi)
                                         for d in dirs) < math.radians(90):
                             continue
-                        cands.append((dist(s, q) - void_r, s, q, void_r))
+                        cands.append(((dist(s, q) - void_r) * f, s, q, void_r, src))
                 cands.sort(key=lambda t: t[0])
                 pick = next((t for t in cands if self._path_ok(t[1], t[2], t[3])
-                             and not self._hugs_wall(t[1], t[2], t[3], i)), None)
+                             and not self._hugs_wall(t[1], t[2], t[3], t[4])), None)
                 if pick is None:
                     break
                 self.ribs.append((pick[1], pick[2]))
@@ -1511,7 +1618,7 @@ class PocketPlanner(object):
                     return
             nodes.append({'p': p, 'void_r': void_r, 'kind': kind})
 
-        for i in sorted(self.circles):
+        for i in self._truss_hole_nodes():
             c, r = self.circles[i]
             add(c, r, 'hole')
         simp = max(self.rib * 0.5, 0.01)
@@ -1540,6 +1647,38 @@ class PocketPlanner(object):
                 self.ribs.append((pts[i], pts[j]))
                 used.update((i, j))
         self.bosses = [pts[i] for i in sorted(used) if nodes[i]['kind'] == 'fill']
+
+    def _truss_hole_nodes(self):
+        """Round holes to run truss ribs from. Holes whose rings are fused (or
+        nearly so - they'll be bridged) form one piece, and only the hole
+        nearest the middle of each piece gets ribs; otherwise every hole of a
+        tight row sends its own rib to the same corner, a fan of ribs that
+        merge into a solid wedge."""
+        G = self._pinch_gap()
+        ids = sorted(i for i in self.circles if self.is_hole[i])
+        parent = dict((i, i) for i in ids)
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for x, i in enumerate(ids):
+            ci, ri = self.circles[i]
+            for j in ids[x + 1:]:
+                cj, rj = self.circles[j]
+                if dist(ci, cj) < ri + rj + self.loop_wall[i] + self.loop_wall[j] + G:
+                    parent[find(i)] = find(j)
+        groups = {}
+        for i in ids:
+            groups.setdefault(find(i), []).append(i)
+        out = []
+        for members in groups.values():
+            mx = sum(self.circles[i][0][0] for i in members) / len(members)
+            my = sum(self.circles[i][0][1] for i in members) / len(members)
+            out.append(min(members, key=lambda i: dist(self.circles[i][0], (mx, my))))
+        return sorted(out)
 
     def _rib_ok(self, na, nb):
         a, b = na['p'], nb['p']
