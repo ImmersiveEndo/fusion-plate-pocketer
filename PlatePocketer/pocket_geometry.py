@@ -709,6 +709,9 @@ class PocketPlanner(object):
         self.patches = []      # solid bridges: {'poly': quad, 'links': (node, node)}
         self.connectors = []
         self.hole_links = set()  # rib indices of connectors that end on another hole
+        # Tight rows of holes become one solid piece first, so the patterns
+        # can treat each row as one thing.
+        self._wrap_hole_rows()
         if strategy != STRATEGY_OPEN and self.rib > 0:
             planners = {
                 STRATEGY_STANDARD: self._plan_truss,
@@ -727,7 +730,6 @@ class PocketPlanner(object):
         # bridges), then make sure nothing floats and every hole has two
         # strong connections, then bridge any weak joints the new connector
         # ribs created.
-        self._wrap_hole_rows()
         self._bridge_pinches()
         if connect_islands and self.rib > 0:
             self._connect_islands()
@@ -1362,36 +1364,20 @@ class PocketPlanner(object):
         return (sum(p[0] for p in cs) / len(cs), sum(p[1] for p in cs) / len(cs))
 
     def _hole_clusters(self):
-        """Hole rings fused into one solid piece: overlapping by at least a
-        rib width, or joined by a solid bridge. A tight row of holes (a
-        goBILDA-style pattern, say) is one piece and only needs holding as one."""
-        holes = [i for i in range(len(self.loops)) if self.is_hole[i]]
-        parent = dict((i, i) for i in holes)
-
-        def find(x):
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
-
-        step = max(min(self.wall, self.rib if self.rib > 0 else self.wall) / 2.0, 1e-3)
-        for i in holes:
-            for a, b in loop_segments(self.loops[i]):
-                for pt in sample_segment(a, b, step):
-                    for sid in self.index.ids_within(pt, self.loop_wall[i] + self.max_wall):
-                        j = self.seg_loop[sid]
-                        if j != i and self.is_hole[j] and find(i) != find(j) and                                 self._loops_strongly_joined_at(pt, i, j, sid):
-                            parent[find(i)] = find(j)
-        nL = len(self.loops)
-        for patch in self.patches:
-            links = [n for n in patch['links'] if n < nL and self.is_hole[n]]
-            if len(links) == len(patch['links']):
-                for n in links[1:]:
-                    parent[find(n)] = find(links[0])
-        groups = {}
-        for i in holes:
-            groups.setdefault(find(i), []).append(i)
-        return sorted(groups.values())
+        """Groups of holes that are held as one piece: each row wrapped in
+        one solid outline (see _wrap_hole_rows) is a group, every other hole
+        stands alone. Rings that are merely bridged together are not one
+        piece - the hole at the end of such a chain would hang off a single
+        bridge."""
+        grouped = set()
+        out = []
+        for q in self.patches:
+            if q.get('row'):
+                out.append(sorted(q['links']))
+                grouped.update(q['links'])
+        out.extend([i] for i in range(len(self.loops))
+                   if self.is_hole[i] and i not in grouped)
+        return sorted(out)
 
     def _connection_points(self, i):
         """Where the strong connections tying hole i's wall ring to the rest
@@ -1832,32 +1818,15 @@ class PocketPlanner(object):
         self.bosses = [pts[i] for i in sorted(used) if nodes[i]['kind'] == 'fill']
 
     def _truss_hole_nodes(self):
-        """Round holes to run truss ribs from. Holes whose rings are fused (or
-        nearly so - they'll be bridged) form one piece, and only the hole
-        nearest the middle of each piece gets ribs; otherwise every hole of a
-        tight row sends its own rib to the same corner, a fan of ribs that
-        merge into a solid wedge."""
-        G = self._pinch_gap()
-        ids = sorted(i for i in self.circles if self.is_hole[i])
-        parent = dict((i, i) for i in ids)
-
-        def find(x):
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
-
-        for x, i in enumerate(ids):
-            ci, ri = self.circles[i]
-            for j in ids[x + 1:]:
-                cj, rj = self.circles[j]
-                if dist(ci, cj) < ri + rj + self.loop_wall[i] + self.loop_wall[j] + G:
-                    parent[find(i)] = find(j)
-        groups = {}
-        for i in ids:
-            groups.setdefault(find(i), []).append(i)
+        """Round holes to run truss ribs from. A row of holes wrapped in one
+        outline is one piece, and only the hole nearest its middle gets
+        ribs; otherwise every hole of a tight row sends its own rib to the
+        same corner, a fan of ribs that merge into a solid wedge."""
         out = []
-        for members in groups.values():
+        for members in self._hole_clusters():
+            members = [i for i in members if i in self.circles]
+            if not members:
+                continue
             mx = sum(self.circles[i][0][0] for i in members) / len(members)
             my = sum(self.circles[i][0][1] for i in members) / len(members)
             out.append(min(members, key=lambda i: dist(self.circles[i][0], (mx, my))))
