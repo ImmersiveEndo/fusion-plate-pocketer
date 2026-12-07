@@ -313,7 +313,8 @@ class PocketResult(object):
         self.pockets = 0
         self.skipped = {}
         self.filleted = 0
-        self.fillet_failed = 0
+        self.fillet_failed = 0   # Fusion refused the fillet
+        self.fillet_no_fit = 0   # corner too tight for the radius, not tried
         self.connectors = 0
         self.bridges = 0
         self.mass_before = 0.0
@@ -332,9 +333,13 @@ class PocketResult(object):
         if self.connectors:
             lines.append('Added {} connector rib(s) so every hole has two strong connections and nothing floats.'.format(
                 self.connectors))
+        if self.fillet_no_fit:
+            lines.append('WARNING: {} corner(s) are too tight for the corner radius and were '
+                         'left sharp (a smaller Corner radius fillets more of '
+                         'them).'.format(self.fillet_no_fit))
         if self.fillet_failed:
-            lines.append('WARNING: {} corner(s) could not be filleted at this radius - '
-                         'they are left sharp.'.format(self.fillet_failed))
+            lines.append('WARNING: Fusion could not fillet {} corner(s); they were left sharp '
+                         'and can be filleted by hand.'.format(self.fillet_failed))
         small = self.skipped.get('too small for cutter', 0)
         if small:
             lines.append('{} region(s) were narrower than the min pocket width / cutter and '
@@ -523,7 +528,7 @@ def pocket_plate(entity, params):
                                  adsk.core.Point3D.create(b[0] + s * nx, b[1] + s * ny, 0))
     for patch in planner.patches:  # solid bridges across weak joints
         poly = patch['poly']
-        for k in range(len(poly)):
+        for k in patch.get('draw', range(len(poly))):
             a, b = poly[k], poly[(k + 1) % len(poly)]
             lines.addByTwoPoints(adsk.core.Point3D.create(a[0], a[1], 0),
                                  adsk.core.Point3D.create(b[0], b[1], 0))
@@ -605,7 +610,8 @@ def pocket_plate(entity, params):
     ok_a, fail_a = _fillet_edges(design, feats, sure_tokens, corner, stats=stats)
     ok_b, fail_b = _fillet_edges(design, feats, unsure_tokens, corner, stats=stats)
     result.filleted = ok_a + ok_b
-    result.fillet_failed = fail_a + fail_b + len(no_fit)
+    result.fillet_failed = fail_a + fail_b
+    result.fillet_no_fit = len(no_fit)
     timer.lap('Corner fillets', '{} corners, {} fillet attempt(s)'.format(
         len(corner_edges), stats['attempts']))
 

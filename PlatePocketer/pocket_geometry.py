@@ -529,6 +529,60 @@ def _in_convex(p, poly, shrink):
     return True
 
 
+def _convex_hull(pts):
+    """Convex hull (counter-clockwise) of (x, y, tag) points."""
+    pts = sorted(set(pts), key=lambda p: (p[0], p[1]))
+    if len(pts) < 3:
+        return pts
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower, upper = [], []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _poly_area(poly):
+    return abs(sum(poly[k][0] * poly[(k + 1) % len(poly)][1] -
+                   poly[(k + 1) % len(poly)][0] * poly[k][1] for k in range(len(poly)))) / 2.0
+
+
+def _discs_area(discs, rows=96):
+    """Area of the union of discs ((centre, radius) pairs), by scanlines."""
+    y0 = min(c[1] - r for c, r in discs)
+    y1 = max(c[1] + r for c, r in discs)
+    h = (y1 - y0) / rows
+    total = 0.0
+    for k in range(rows):
+        y = y0 + (k + 0.5) * h
+        spans = []
+        for c, r in discs:
+            dy = y - c[1]
+            if abs(dy) < r:
+                w = math.sqrt(r * r - dy * dy)
+                spans.append((c[0] - w, c[0] + w))
+        spans.sort()
+        cur = None
+        for a, b in spans:
+            if cur is None or a > cur[1]:
+                if cur:
+                    total += (cur[1] - cur[0]) * h
+                cur = [a, b]
+            else:
+                cur[1] = max(cur[1], b)
+        if cur:
+            total += (cur[1] - cur[0]) * h
+    return total
+
+
 def region_area(segs, rows=64):
     """Area of the region bounded by an unordered set of closed-loop
     segments (even-odd), by scanline integration."""
@@ -673,6 +727,7 @@ class PocketPlanner(object):
         # bridges), then make sure nothing floats and every hole has two
         # strong connections, then bridge any weak joints the new connector
         # ribs created.
+        self._wrap_hole_rows()
         self._bridge_pinches()
         if connect_islands and self.rib > 0:
             self._connect_islands()
@@ -808,7 +863,11 @@ class PocketPlanner(object):
                         union(nL + k, j)
 
         for patch in self.patches:
-            union(*patch['links'])
+            links = patch['links']
+            for x in range(1, len(links)):
+                union(links[0], links[x])
+            for k in patch.get('rib_links', ()):
+                union(links[0], nL + k)
 
         for k in range(len(self.ribs)):
             link_rib(k)
@@ -997,6 +1056,88 @@ class PocketPlanner(object):
         x0, y0, x1, y1 = bbox_of_segments(loop_segments(self.loops[i]))
         return ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
 
+    def _wrap_hole_rows(self):
+        """Give each tight group of round holes (a goBILDA-style row, say)
+        one smooth outline: the convex hull of their wall rings, a rounded
+        "capsule". Without it the rings make a bumpy outline with sharp
+        notches where they meet, and every rib that passes near one of the
+        bumps gets its own little bridge - a pile of tilted blocks.
+
+        Only used where the hull hugs the rings; a bent or L-shaped group
+        would have its hull swallow pocket area, so it keeps its rings."""
+        G = self._pinch_gap()
+        ids = sorted(i for i in self.circles if self.is_hole[i])
+        parent = dict((i, i) for i in ids)
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for x, i in enumerate(ids):
+            ci, ri = self.circles[i]
+            for j in ids[x + 1:]:
+                cj, rj = self.circles[j]
+                if dist(ci, cj) < ri + rj + self.loop_wall[i] + self.loop_wall[j] + G:
+                    parent[find(i)] = find(j)
+        groups = {}
+        for i in ids:
+            groups.setdefault(find(i), []).append(i)
+
+        n = 96
+        for members in groups.values():
+            if len(members) < 2:
+                continue
+            discs = [(self.circles[i][0], self.circles[i][1] + self.loop_wall[i]) for i in members]
+            pts = []
+            for d, (c, R) in enumerate(discs):
+                for k in range(n):
+                    a = 2.0 * math.pi * k / n
+                    pts.append((c[0] + R * math.cos(a), c[1] + R * math.sin(a), d))
+            row = {'links': tuple(members), 'row': True, 'width': 0.0, 'discs': discs,
+                   'pts': pts, 'rib_links': [], 'rib_contacts': []}
+            self._set_row_hull(row)
+            if _poly_area(row['poly']) > 1.15 * _discs_area(discs):
+                continue  # not a straight row: the hull would fill pocket area
+            self.patches.append(row)
+
+    @staticmethod
+    def _set_row_hull(row):
+        hull = _convex_hull(row['pts'])
+        row['poly'] = [(x, y) for x, y, _ in hull]
+        # Only the straight runs from one ring to the next (or to a rib) are
+        # new outline; the arcs are the rings' own keep-out circles, and the
+        # runs along a rib are that rib's own edge.
+        row['draw'] = [k for k in range(len(hull))
+                       if hull[k][2] != hull[(k + 1) % len(hull)][2]]
+
+    def _grow_row(self, row, k, contact, G):
+        """A rib passes just outside a row outline, too close for a cutter
+        to get between: stretch the outline to meet the rib, a smooth web
+        instead of a separate bridge block."""
+        a, b = self.ribs[k]
+        L = dist(a, b)
+        if L < 1e-9:
+            return False
+        h = self.rib / 2.0
+        n = (-(b[1] - a[1]) / L, (b[0] - a[0]) / L)
+        discs = row['discs']
+        rc = (sum(c[0] for c, _ in discs) / len(discs), sum(c[1] for c, _ in discs) / len(discs))
+        sgn = 1.0 if (rc[0] - a[0]) * n[0] + (rc[1] - a[1]) * n[1] > 0 else -1.0
+        add = []
+        for p in sample_segment(a, b, max(min(G, self.rib) / 4.0, 1e-3)):
+            e = (p[0] + n[0] * h * sgn, p[1] + n[1] * h * sgn)
+            if min(dist(e, c) - R for c, R in discs) < G:
+                add.append((e[0], e[1], -1))
+        if len(add) < 2:
+            return False
+        row['pts'] = row['pts'] + add
+        self._set_row_hull(row)
+        row['rib_links'].append(k)
+        row['rib_contacts'].append(contact)
+        return True
+
     def _bridge_pinches(self):
         """Turn weak joints into solid bridges.
 
@@ -1074,7 +1215,17 @@ class PocketPlanner(object):
             key = (frozenset((nA, nB)), side)
             if key in done:
                 continue
+            rows = [q for q in self.patches if q.get('row')]
+            if nB < nL and any(nA in q['links'] and nB in q['links'] for q in rows):
+                continue  # two holes of one row: its outline already joins them
+            if nB >= nL and any(nA in q['links'] and (_in_convex(pB, q['poly'], h) or
+                                                       (nB - nL) in q.get('rib_links', ()))
+                                for q in rows):
+                continue  # the rib already lands squarely on the row outline
             done.add(key)
+            row = next((q for q in rows if nA in q['links']), None)
+            if row is not None and nB >= nL and self._grow_row(row, nB - nL, pB, G):
+                continue
             patch = self._make_bridge(pA, pB, nA, nB, G, rib_idx)
             if patch:
                 patch['side'] = side
@@ -1167,8 +1318,37 @@ class PocketPlanner(object):
         """Directions, seen from the cluster's centre, of the strong
         connections tying a group of fused hole rings to the rest of the plate."""
         c = self._cluster_centre(members)
-        return [math.atan2(q[1] - c[1], q[0] - c[0])
-                for i in members for q in self._connection_points(i)]
+        pts = [q for i in members for q in self._connection_points(i)]
+        pts.extend(self._row_outline_points(members))
+        return [math.atan2(q[1] - c[1], q[0] - c[0]) for q in pts]
+
+    def _row_outline_points(self, members):
+        """Where ribs land, with their full width, on the smooth outline of
+        a row of holes (see _wrap_hole_rows)."""
+        mset = set(members)
+        polys = [q['poly'] for q in self.patches if q.get('row') and set(q['links']) <= mset]
+        if not polys:
+            return []
+        h = self.rib / 2.0
+        step = max(self.rib / 3.0, 1e-3)
+        out = []
+        for q in self.patches:
+            if q.get('row') and set(q['links']) <= mset:
+                out.extend(q['rib_contacts'])
+        for poly in polys:
+            for k, (a, b) in enumerate(self.ribs):
+                if k in self.hole_links:
+                    continue
+                pts = sample_segment(a, b, step)
+                if not any(_in_convex(p, poly, h) for p in pts):
+                    continue
+                prev = _in_convex(pts[0], poly, 0.0)
+                for p in pts[1:]:
+                    cur = _in_convex(p, poly, 0.0)
+                    if cur != prev:
+                        out.append(p)
+                    prev = cur
+        return out
 
     def hole_is_held(self, i):
         """Is hole i (with any rings fused to it) held from two sides?"""
@@ -1204,9 +1384,10 @@ class PocketPlanner(object):
                             parent[find(i)] = find(j)
         nL = len(self.loops)
         for patch in self.patches:
-            a, b = patch['links']
-            if a < nL and b < nL and self.is_hole[a] and self.is_hole[b]:
-                parent[find(a)] = find(b)
+            links = [n for n in patch['links'] if n < nL and self.is_hole[n]]
+            if len(links) == len(patch['links']):
+                for n in links[1:]:
+                    parent[find(n)] = find(links[0])
         groups = {}
         for i in holes:
             groups.setdefault(find(i), []).append(i)
@@ -1266,6 +1447,8 @@ class PocketPlanner(object):
                         break
 
         for patch in self.patches:
+            if len(patch['links']) != 2:
+                continue  # a row outline, not a bridge to something else
             other = [n for n in patch['links'] if n != i]
             if i in patch['links'] and other and                     (other[0] >= len(self.loops) or not self.is_hole[other[0]]):
                 px = sum(p[0] for p in patch['poly']) / 4.0

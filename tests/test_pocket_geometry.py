@@ -434,5 +434,57 @@ class EdgeBiasTests(unittest.TestCase):
             self.assertLess(np.mean(edge), np.mean(inner), 'seed %d' % seed)
 
 
+# A plate like the ones testers used: corner bolt holes, two tight
+# goBILDA-style rows of small holes, a bearing bore.
+ROWS_PLATE = [rect(0, 0, 24, 12)] +     [circle(x, y, 0.2, 32) for x, y in ((1, 1), (23, 1), (1, 11), (23, 11), (12, 6))] +     [circle(5 + 0.8 * i, 8.5, 0.2, 32) for i in range(4)] +     [circle(16.5, 3 + 0.8 * i, 0.2, 32) for i in range(3)] + [circle(7, 3.5, 1.1, 64)]
+
+
+class TidyConnectionTests(unittest.TestCase):
+    """Testers saw "random connections that are not needed"."""
+
+    def plan(self, strategy):
+        return geo.PocketPlanner([ROWS_PLATE], 0.4, 0.3, 0.16, strategy, 4.0, seed=1, min_pocket=0.5)
+
+    def test_hole_row_is_one_piece(self):
+        p = self.plan(geo.STRATEGY_TRUSS)
+        rows = [m for m in p._hole_clusters() if len(m) > 1]
+        self.assertEqual(sorted(len(m) for m in rows), [3, 4])
+
+    def test_no_rib_fan_from_hole_rows(self):
+        # Each tight row sends ribs from one hole only, not from every hole.
+        for s in (geo.STRATEGY_STANDARD, geo.STRATEGY_TRUSS):
+            p = self.plan(s)
+            for members in p._hole_clusters():
+                if len(members) < 2:
+                    continue
+                centres = [p.circles[i][0] for i in members]
+                used = set(k for k, c in enumerate(centres)
+                           for a, b in p.ribs if geo.dist(a, c) < 1e-6 or geo.dist(b, c) < 1e-6)
+                self.assertLessEqual(len(used), 1, '%s: ribs from %d holes of one row' % (s, len(used)))
+
+    def test_few_connectors_and_none_on_corner_holes(self):
+        corners = [(1, 1), (23, 1), (1, 11), (23, 11)]
+        for s in (geo.STRATEGY_STANDARD, geo.STRATEGY_TRUSS, geo.STRATEGY_ISOGRID,
+                  geo.STRATEGY_ORTHOGRID, geo.STRATEGY_HONEYCOMB, geo.STRATEGY_VORONOI):
+            p = self.plan(s)
+            self.assertLessEqual(len(p.connectors), 3, s)
+            for a, b in p.connectors:
+                for c in corners:
+                    self.assertGreater(min(geo.dist(a, c), geo.dist(b, c)), 0.5,
+                                       '%s: connector on corner hole %r' % (s, c))
+            for i, hole in enumerate(p.is_hole):
+                if hole:
+                    self.assertTrue(p.hole_is_held(i), '%s hole %d' % (s, i))
+
+    def test_grid_connectors_follow_the_pattern(self):
+        for s in (geo.STRATEGY_ISOGRID, geo.STRATEGY_ORTHOGRID, geo.STRATEGY_HONEYCOMB):
+            p = self.plan(s)
+            dirs = p._pattern_dirs()
+            for a, b in p.connectors:
+                ang = math.atan2(b[1] - a[1], b[0] - a[0])
+                off = min(abs((ang - d + math.pi) % (2 * math.pi) - math.pi) for d in dirs)
+                self.assertLess(off, math.radians(1), '%s connector at an odd angle' % s)
+
+
 if __name__ == '__main__':
     unittest.main()
